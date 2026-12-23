@@ -1,0 +1,152 @@
+{
+  "record": "full-duplex-dag-scheduling-2026-12-23",
+  "created_utc": "2026-12-23",
+  "scope": "Read-only codebase audit and primary-source web verification for proposal 09 (Feedback-Edge-Aware Deadline Scheduling for Heterogeneous Full-Duplex Inference under Non-Preemptive Blocking). No framework code was modified and no GPU experiments were executed. Cited 2025-2026 papers are recorded from primary online pages/arXiv abstracts and are not yet archived in papers/ or papers.json.",
+  "local_code_audits": [
+    {
+      "repo": "/Users/zkx/sglang",
+      "commit": "0fafbacb2e4e02e2c1f8e7437bb6a73087e195f2",
+      "findings": [
+        {
+          "file": "python/sglang/srt/managers/scheduler.py",
+          "lines": "5124-5145, 5863, 7828-7865",
+          "observation": "enable_priority_preemption triggers only at admission when batch space is exhausted; _abort_chunked defers chunked-prefill aborts to the next schedule; abort_request still executes one decode forward pass for running requests."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/sglang-omni",
+      "commit": "c75ac3f7616109dbdf70de6383de22657863e637",
+      "findings": [
+        {
+          "file": "sglang_omni/models/qwen3_omni/thinker_session.py",
+          "lines": "41",
+          "observation": "CODEC_FRAME_MS = 80 defines the 80 ms streaming acoustic frame cadence."
+        },
+        {
+          "file": "examples/sglive/docs/GAPS.md",
+          "lines": "1-17",
+          "recorded_demo_commit": "53b87cf",
+          "observation": "Gap 5 (8192 context exhausted in ~110 s at 1 fps), Gap 7 (~1000 image tokens per executor step), Gap 9 (no runtime priority linking an in-flight executor request to a user speech interruption), Gap 10 (three unrelated services)."
+        },
+        {
+          "file": "examples/sglive/docs/RESULTS.md",
+          "lines": "1-295",
+          "recorded_demo_commits": "53b87cf (8x4090D runs) and a2e80bb (1xH200 runs)",
+          "observation": "Colocating MiniCPM-o 4.5 + Qwen3-ASR + Qwen3.8-27B on 1xH200 (141 GB) consumes 134 GB; Qwen executor step time is bimodal (~0.3 s vs ~0.6 s); Holo4-27B takes 640 ms/step (12 s with thinking enabled) with #cached-token: 0 on image requests; page navigation causes 3.0 s action intervals; single-step GUI prompts carry 960-1000 visual tokens (119 ms prefill vs ~442 ms decode for 24 JSON tokens on 4x4090D); larger contexts scale routing call median latency 1.7x-2.4x; spoken correction stop latency is 0.68-1.05 s."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/vllm-omni",
+      "commit": "726536fbed886318a741b606eb83274a899c9aa5",
+      "findings": [
+        {
+          "file": "vllm_omni/core/sched/preemption_reserve.py",
+          "lines": "1-15",
+          "observation": "Tracks outstanding KV block growth demand to protect running requests from KV preemption; does not model temporal deadlines."
+        },
+        {
+          "file": "vllm_omni/core/sched/dtps_scheduler.py",
+          "lines": "1-25",
+          "observation": "DTPS reorders AR waiting queue by task type and DiT load; explicitly restricts supported topology to single AR stage -> single downstream DiT stage and rejects multi-downstream topologies at config time."
+        },
+        {
+          "file": "vllm_omni/core/sched/pd_rotation.py",
+          "lines": "1-60",
+          "observation": "LocalPDRotator alternates prefill/decode steps locally and is explicitly restricted to MiniCPMO45OmniForConditionalGeneration (model_stage='llm', session_mode='duplex')."
+        },
+        {
+          "file": "vllm_omni/core/sched/duplex_stage_work.py",
+          "lines": "1-120",
+          "observation": "DuplexStageWorkRecorder records host-side step spans [epoch, seq, start_ns, duration_ns] and attaches them to OmniEngineCoreOutput.stage_work for API-side telemetry; spans are not fed back into scheduler admission control."
+        }
+      ]
+    }
+  ],
+  "web_verified_references_not_archived": [
+    {
+      "short_name": "OmniCast / LiveServe",
+      "title": "OmniCast: Interaction-Aware Serving for Real-Time Omni-Modal LLMs",
+      "identifier": "arXiv:2606.22983",
+      "date": "2026-06",
+      "authors": "Xiangyu Zhi et al.",
+      "verified_claims": "Introduces an interaction plane exposing playback progress, VAD, and barge-in to urgency-based scheduling (U0/U1), generation pacing against playback frontier, and next-use-aware KV preloading."
+    },
+    {
+      "short_name": "VoxServe",
+      "title": "VoxServe: Streaming-Centric Serving System for Speech Language Models",
+      "identifier": "arXiv:2602.00269",
+      "date": "2026-01",
+      "authors": "Keisuke Kamahori, Rohan Kadekodi, Garv Ghai, Wei-Tzu Lee, Atindra Jha, Stephanie Wang, Arvind Krishnamurthy, Baris Kasikci (UW)",
+      "verified_claims": "Spatially partitions GPU SMs by urgency to overlap SpeechLM token generation with audio codec execution and avoid playback stalls."
+    },
+    {
+      "short_name": "M*",
+      "title": "M*: A Modular, Extensible, Serving System for Multimodal Models",
+      "identifier": "arXiv:2606.12688",
+      "date": "2026-06",
+      "authors": "Atindra Jha, Stephanie Wang, Baris Kasikci et al. (Stanford/UW/CMU)",
+      "verified_claims": "Represents composite multimodal/world-model/action-policy pipelines as Walk Graphs and optimizes cluster execution across stages."
+    },
+    {
+      "short_name": "Cornserve",
+      "title": "Cornserve: A Distributed Serving System for Any-to-Any Multimodal Models",
+      "identifier": "arXiv:2603.12118 (ACM CAIS 2026 Demo); companion Cornfigurator arXiv:2512.14098",
+      "date": "2026-03",
+      "authors": "Jae-Won Chung et al. (University of Michigan)",
+      "verified_claims": "Provides component disaggregation (model fission) and direct tensor routing for any-to-any multimodal models."
+    },
+    {
+      "short_name": "RPS-Serve",
+      "title": "Rocks, Pebbles and Sand: Modality-Aware Scheduling for Multimodal Large Language Model Inference",
+      "identifier": "arXiv:2603.26498",
+      "date": "2026-03",
+      "authors": "Konstantinos Papaioannou, Thaleia Dimitra Doudali",
+      "verified_claims": "Separates video (rocks), image (pebbles), and text (sand) requests to reduce head-of-line blocking for request-level MLLM TTFT SLOs."
+    },
+    {
+      "short_name": "ModServe",
+      "title": "ModServe: Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving",
+      "identifier": "arXiv:2502.00937 (ACM SoCC 2025)",
+      "authors": "Haoran Qiu et al.",
+      "verified_claims": "Decouples encoding and decoding stages with modality-aware routing and autoscaling for heavy-tailed multimodal request traffic."
+    },
+    {
+      "short_name": "ElasticMM",
+      "title": "ElasticMM: Efficient Multimodal LLMs Serving with Elastic Multimodal Parallelism",
+      "identifier": "arXiv:2507.10069 (NeurIPS 2025 Oral)",
+      "authors": "Zedong Liu et al.",
+      "verified_claims": "Dynamically adapts parallelism partitions across multimodal encoding and decoding stages with unified multimodal prefix caching."
+    },
+    {
+      "short_name": "SLOs-Serve",
+      "title": "SLOs-Serve: Optimized Serving of Multi-SLO LLMs",
+      "identifier": "arXiv:2504.08784",
+      "date": "2025-04",
+      "authors": "Siyuan Chen et al.",
+      "verified_claims": "Uses dynamic programming over chunked prefill and speculative decoding to allocate tokens under multi-SLO request constraints."
+    },
+    {
+      "short_name": "XSched",
+      "title": "XSched: Preemptive Scheduling for Diverse XPUs",
+      "identifier": "OSDI 2025",
+      "authors": "Weihang Shen et al. (SJTU)",
+      "verified_claims": "Provides preemptible command queue abstraction (XQueue) for fine-grained preemption across GPUs/NPUs/FPGAs."
+    },
+    {
+      "short_name": "LithOS",
+      "title": "LithOS: An Operating System for Efficient Machine Learning on GPUs",
+      "identifier": "SOSP 2025",
+      "authors": "Coppock et al. (CMU/Meta)",
+      "verified_claims": "Introduces TPC-level spatial sharing and a Kernel Atomizer to reduce GPU head-of-line blocking and tail latency."
+    },
+    {
+      "short_name": "Tally",
+      "title": "Tally: Non-Intrusive Performance Isolation for Concurrent Deep Learning Workloads",
+      "identifier": "ASPLOS 2025",
+      "authors": "Zhao et al. (Stanford/UofT)",
+      "verified_claims": "Enforces GPU performance isolation via thread-block-level kernel scheduling."
+    }
+  ]
+}

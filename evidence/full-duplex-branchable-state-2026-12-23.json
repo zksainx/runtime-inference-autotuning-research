@@ -1,0 +1,180 @@
+{
+  "record": "full-duplex-branchable-state-2026-12-23",
+  "created_utc": "2026-12-23",
+  "scope": "Read-only codebase audit and primary-source web verification for proposal 08 (Branchable Inference State for Full-Duplex Agents under Partial External Commits). No framework code was modified and no GPU experiments were executed. Cited 2025-2026 papers are recorded from primary online pages/arXiv abstracts and are not yet archived in papers/ or papers.json.",
+  "local_code_audits": [
+    {
+      "repo": "/Users/zkx/sglang",
+      "commit": "0fafbacb2e4e02e2c1f8e7437bb6a73087e195f2",
+      "findings": [
+        {
+          "file": "python/sglang/srt/session/streaming_session.py",
+          "lines": "217-223",
+          "observation": "try_cache_finished_req checks isinstance(req.finished_reason, FINISH_ABORT) and executes del self.slots[req.session.session_id], releasing the parked SessionSlot and forcing subsequent turns to re-prefill."
+        },
+        {
+          "file": "python/sglang/srt/managers/scheduler.py",
+          "lines": "5124-5145, 7828-7865",
+          "observation": "_abort_chunked defers chunked-prefill aborts via _pending_chunked_abort_req until the next schedule; abort_request finishes a running request through request_finish and still runs one decode forward pass."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/sglang-omni",
+      "commit": "c75ac3f7616109dbdf70de6383de22657863e637",
+      "findings": [
+        {
+          "file": "sglang_omni/models/qwen3_omni/thinker_session.py",
+          "lines": "41, 61, 81",
+          "observation": "CODEC_FRAME_MS = 80. Inline comments state that a cut landing while a unit generates cannot reach native KV (recorded as has_stale_kv = True) and truncating a committed reply sets rebuild = True to re-prefill the whole history."
+        },
+        {
+          "file": "sglang_omni/pipeline/tentative_barge_in.py",
+          "lines": "1-120",
+          "observation": "TentativeBargeInPolicy manages speech-presentation control (YIELD_OUTPUT, RESUME_OUTPUT, INTERRUPT) keyed by speech IDs and reply turns, without OS side-effect tracking or model state checkpoints."
+        },
+        {
+          "file": "examples/sglive/docs/GAPS.md",
+          "lines": "1-17",
+          "recorded_demo_commit": "53b87cf (with origin/main notes on 87db99297)",
+          "observation": "Documents 10 observed/expected gaps for a Skydive-style agent, including Gap 1 (no native action output), Gap 2 (cannot inject executor results; front invented description of 'SGLAGN' and announced a submit click that had not happened), Gap 8 (no pre-execution veto hook), and Gap 10 (front, ASR, and executor share no session id, clock, or history)."
+        },
+        {
+          "file": "examples/sglive/docs/RESULTS.md",
+          "lines": "1-225",
+          "recorded_demo_commits": "53b87cf (4090D runs) and a2e80bb (H200 runs)",
+          "observation": "Records spoken correction stop latency 0.68-1.05 s (1.20-1.66 s before optimization), spoken stop 0.84 s (1.46 s before), one in-flight action landing 4 ms before speech was detected, an earlier speculative implementation letting the old task act while the user spoke, front model inventing 'SGL-AXAG', and Notepad 'Add New Tab' clicked twice across turns."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/vllm-omni",
+      "commit": "726536fbed886318a741b606eb83274a899c9aa5",
+      "findings": [
+        {
+          "file": "vllm_omni/core/sched/hybrid_checkpoint.py",
+          "lines": "1-24",
+          "observation": "Implements quiescent-barrier (WAITING_FOR_STREAMING_REQ, num_output_placeholders == 0) KV + GDN/Mamba checkpoint/restore for Fish Audio Realtime1-Mini-Thinker, with a mutually exclusive 1-slot pool per active session (C_floor vs C_turn) and fail-safe slot release upon preemption or finish."
+        },
+        {
+          "file": "vllm_omni/engine/duplex/session/playback_ledger.py",
+          "lines": "1-65",
+          "observation": "Applies client playback.ack (played_ms, committed_ms) to commit or truncate assistant items in session history; operates independently of hybrid_checkpoint."
+        },
+        {
+          "file": "vllm_omni/engine/duplex/session/tool_calls.py",
+          "lines": "1-60",
+          "observation": "Tracks epoch-fenced client function-call lifecycle (pending -> accepted | timed_out | cancelled) with tombstones, decoupled from GPU checkpoint slots."
+        },
+        {
+          "file": "vllm_omni/engine/duplex/session/action_ledger.py",
+          "lines": "1-40",
+          "observation": "Per-session RL/token-sampling capture ledger assembling sealed DuplexActionRecordSet payloads; NOT an external OS side-effect ledger."
+        }
+      ]
+    }
+  ],
+  "web_verified_references_not_archived": [
+    {
+      "short_name": "PACE",
+      "title": "PACE: A Playback-Aligned Context Engine for LLM-Based Full-Duplex Voice Dialogue",
+      "identifier": "arXiv:2608.07631",
+      "date": "2026-08",
+      "authors": "Shibo Wang, Zicheng Zhang, Libo Wang, Junfeng Ma",
+      "verified_claims": "Defines Generative Context Mis-anchoring (GCM); reports Referent Anchoring Accuracy improving from 25.0% to 96.3% on GCM-Bench (108 cases) via playback-boundary middleware."
+    },
+    {
+      "short_name": "Aborted but Not Forgotten",
+      "title": "Aborted but Not Forgotten: KV-Cache Retention Breaks Rollback Consistency in Language Agents",
+      "identifier": "arXiv:2608.15939",
+      "date": "2026-08",
+      "authors": "Guijia Zhang, Harry Yang (HKUST)",
+      "verified_claims": "Demonstrates that retained physical KV state across logical application rollbacks leaks aborted branches and can manipulate downstream protected actions in stateful language agents."
+    },
+    {
+      "short_name": "ACRFence",
+      "title": "ACRFence: Preventing Semantic Rollback Attacks in Agent Checkpoint-Restore",
+      "identifier": "arXiv:2603.20625",
+      "date": "2026-03",
+      "verified_claims": "Identifies Action Replay and Authority Resurrection vulnerabilities in agent checkpoint-restore and enforces framework-level replay-or-fork fences over irreversible effects."
+    },
+    {
+      "short_name": "Safe to Resume?",
+      "title": "Safe to Resume? Breaking Execution Continuity of Agent Execution via Rollback",
+      "identifier": "arXiv:2608.29381",
+      "date": "2026-08",
+      "verified_claims": "Analyzes checkpoint-rollback security failures across stateful LLM agent frameworks such as LangGraph, Cline, and Hermes."
+    },
+    {
+      "short_name": "SagaLLM",
+      "title": "SagaLLM: Context Management, Validation, and Transaction Guarantees for Multi-Agent LLM Planning",
+      "identifier": "arXiv:2503.11951 (VLDB)",
+      "authors": "Edward Y. Chang, Longling Geng (Stanford)",
+      "verified_claims": "Adapts Saga compensating transactions to multi-agent LLM planning workflows at the orchestration layer."
+    },
+    {
+      "short_name": "Eidolon",
+      "title": "Eidolon: Accelerating OS Agent Serving with Speculative Action Execution",
+      "identifier": "arXiv:2612.21689",
+      "date": "2026-12",
+      "verified_claims": "Combines DraftCore (LoRA drafters on frozen policy weights) and MirrorDesk (gVisor dfork CoW desktop fork) for turn-based speculative OS action execution."
+    },
+    {
+      "short_name": "HybridSpec-CUA",
+      "title": "HybridSpec-CUA: Accelerating Long-Horizon Computer-Use Agents with Hybrid Interfaces via Irreversibility-Aware Speculation",
+      "identifier": "arXiv:2612.00870",
+      "date": "2026-12",
+      "verified_claims": "Uses weak/strong model speculation with irreversibility-aware review boundaries for turn-based GUI/CLI agents."
+    },
+    {
+      "short_name": "vLLM-Omni",
+      "title": "vLLM-Omni: Fully Disaggregated Serving for Any-to-Any Multimodal Models / Technical Report",
+      "identifier": "arXiv:2602.02204, arXiv:2610.09307",
+      "date": "2026-02 / 2026-10",
+      "verified_claims": "Disaggregated multi-stage omni-modality serving runtime extending vLLM."
+    },
+    {
+      "short_name": "Spool",
+      "title": "Spool: Low-Latency Streaming Inference for Hybrid Vision-Language Models",
+      "identifier": "arXiv:2611.23228",
+      "date": "2026-11",
+      "authors": "Rui Ning, Om Chabra, Hari Balakrishnan (MIT CSAIL)",
+      "verified_claims": "Uses associative composition of affine per-frame state transforms to drop expired FIFO video frames from Gated DeltaNet recurrent states without window replay."
+    },
+    {
+      "short_name": "Marconi",
+      "title": "Marconi: Prefix Caching for the Era of Hybrid LLMs",
+      "identifier": "arXiv:2411.19379 (MLSys 2025 Honorable Mention)",
+      "authors": "Rui Pan et al.",
+      "verified_claims": "Prefix caching admission and eviction policies for hybrid Attention+SSM models where in-place recurrent updates prevent partial-prefix rollback."
+    },
+    {
+      "short_name": "Duopra",
+      "title": "Duopra: From Full-Duplex Conversation to Full-Duplex Agency",
+      "identifier": "arXiv:2611.25773",
+      "date": "2026-11",
+      "verified_claims": "Open-weight full-duplex agency model (Chechen123/Duopra) combining conversational control with tool invocation and argument revision."
+    },
+    {
+      "short_name": "Realtime-Venus",
+      "title": "Realtime-Venus: A full-duplex interaction system with asynchronous delegation",
+      "identifier": "arXiv:2609.13814",
+      "date": "2026-09",
+      "verified_claims": "Ant Group and Tsinghua 9B audio/omni full-duplex models (inclusionAI/Realtime-Venus) with dual-loop asynchronous delegation."
+    },
+    {
+      "short_name": "DuplexGUI",
+      "title": "DuplexGUI: Benchmarking Full-Duplex Interaction for GUI Agents",
+      "identifier": "arXiv:2612.26760",
+      "date": "2026-12",
+      "verified_claims": "Cross-platform full-duplex GUI benchmark with 2,831 fixed instances derived from WebArena-Verified, AndroidWorld, and OSWorld-Verified."
+    },
+    {
+      "short_name": "Speculator",
+      "title": "Speculative Execution in a Distributed File System",
+      "identifier": "SOSP 2005",
+      "authors": "Edmund B. Nightingale, Peter M. Chen, Jason Flinn",
+      "verified_claims": "Classical OS speculative execution model enforcing commit barriers before externalizing speculative output."
+    }
+  ]
+}
