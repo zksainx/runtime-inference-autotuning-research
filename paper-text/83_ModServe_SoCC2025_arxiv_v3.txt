@@ -1,0 +1,1744 @@
+Source: 83_ModServe_SoCC2025_arxiv_v3.pdf
+Pages: 14
+
+===== PDF PAGE 1 =====
+arXiv:2502.00937v3 [cs.DC] 22 Oct 2025
+ModServe: Modality- and Stage-Aware Resource Disaggregation
+for Scalable Multimodal Model Serving
+Anish Biswas
+Microsoft Research India, India
+t-anibiswas@microsoft.com
+Alind Khare
+Microsoft M365 Research, India
+alindkhare@microsoft.com
+Zeyu Zhang
+University of Virginia, USA
+qxc4fh@virginia.edu
+Ramachandran Ramjee
+Microsoft Research India, India
+ramjee@microsoft.com
+Zihan Zhao
+University of Virginia, USA
+rxy6cc@virginia.edu
+Esha Choukse
+Microsoft Azure Research, USA
+esha.choukse@microsoft.com
+Haiying Shen
+University of Virginia, USA
+hs6ms@virginia.edu
+Rodrigo Fonseca
+Microsoft Azure Research, USA
+fonseca.rodrigo@microsoft.com
+Haoran Qiu
+Microsoft Azure Research, USA
+haoran.qiu@microsoft.com
+Jayashree Mohan
+Microsoft Research India, India
+jamohan@microsoft.com
+Íñigo Goiri
+Microsoft Azure Research, USA
+inigog@microsoft.com
+Chetan Bansal
+Microsoft M365 Research, USA
+chetanb@microsoft.com
+Abstract
+Large multimodal models (LMMs) demonstrate impressive capa-
+bilities in understanding images, videos, and audio beyond text.
+However, efficiently serving LMMs in production environments
+poses significant challenges due to their complex model architec-
+tures and heterogeneous characteristics across their multi-stage
+inference pipelines and modalities.
+We present the first comprehensive systems analysis of two
+prominent LMM architectures, decoder-only and cross-attention,
+across six representative open-source models, revealing key sys-
+tems design implications. We also present an in-depth analysis of
+production LMM inference traces, uncovering unique multimodal
+workload characteristics, including variable, heavy-tailed request
+distributions and bursty traffic patterns.
+Based on these insights, we propose ModServe, a modular LMM
+serving system that decouples model stages for independent opti-
+mization and adaptive scaling. ModServe dynamically reconfigures
+stages and handles bursty traffic with modality-aware scheduling
+and autoscaling to meet tail latency SLOs while minimizing costs.
+ModServe achieves 3.3–5.5×higher throughput (leading to 25–
+41.3% cost saving) while meeting SLOs on a 128-GPU cluster with
+production multimodal traces.
+1 Introduction
+The rapid advancement in generative AI has led to the development
+of large multimodal models (LMMs) capable of processing inputs
+across various modalities such as text, image, video, and audio.
+These models have demonstrated remarkable capabilities in tasks
+like image captioning [6, 21, 40], visual question answering [51, 52],
+multimodal dialogue systems [9, 30, 58], and voice assistant [18].
+This has led to a rapid adoption of LMMs in production services,
+including online user-facing applications where latency service-
+level objectives (SLOs) are critical.
+Unlike traditional large language models (LLMs) that process
+purely textual inputs using a single component, a decoder-based
+Monolith (vLLM)
++
+Decoupled (ModServe)
+Figure 1: Impact of image/video workload on LMM inference
+TTFT for state-of-the-art implementation of Llama3.2-11B
+on vLLM vs. ModServe with an 8-A100 GPU server. The
+“Monolith” setup deploys the full model using 8 GPUs while
+the “Decoupled” setup deploys the LLM backend on 4 GPUs
+and four image encoders on the other 4 GPUs.
+transformer architecture [61], LMMs handle fundamentally differ-
+ent types of inputs, each requiring distinct processing approaches.
+This heterogeneity introduces unique serving complexities that de-
+mand novel analysis and serving strategies. For Image-Text-to-Text
+models [25], the inference pipeline consists of multiple specialized
+stages: image preprocessing to transform raw images into tensor
+representations, image encoding to convert these tensors into image
+tokens, and a language model backend that combines text prompts
+with image tokens to generate text outputs. Currently, these stages
+are typically served as a monolithic system [5, 27, 62], where all
+components are integrated within a single serving instance and
+scaled together as a unified entity. While recent LLM serving sys-
+tems adopt prefill-decode (PD) disaggregation [46, 65] to reduce the
+performance interference at the LLM backend, these optimizations
+remain text-centric and overlook the upstream stages of multimodal
+preprocessing and encoding, which are still tightly coupled within
+a monolithic serving instance.
+This lack of modality-aware decoupling limits the efficiency and
+scalability of existing monolithic inference serving systems when
+serving workloads beyond text. These systems struggle to meet
+1
+
+===== PDF PAGE 2 =====
+time-to-first-token (TTFT) SLOs because multimodal input prepro-
+cessing and encoding are in the critical path. Figure 1 illustrates
+the challenges faced by a monolithic deployment in scaling as the
+number of images per request increases (a common scenario in
+multi-image or video workloads), resulting in sharp TTFT degrada-
+tion. As a result, image-heavy requests can result in head-of-line
+(HoL) blocking, reducing system responsiveness and causing re-
+source overprovisioning.
+Our Work. In this paper, we present the first comprehensive sys-
+tems analysis of two leading LMM architectures: cross-attention
+(CroAttn) and decoder-only (DecOnly), on both open-source LMMs
+and novel production LMM inference traces in Azure datacenters.
+We analyze their multi-stage inference pipelines, performance-
+resource tradeoffs, and production workload patterns, including
+variable request rates, diverse multimodal inputs, and bursty traffic.
+To advance research in this area, we release the first open-source
+multimodal trace from our production clusters, enabling the com-
+munity to study real-world deployment patterns.
+Our analysis identifies three key insights for optimizing LMM
+inference. First, different LMM inference stages exhibit diverse per-
+formance characteristics and varying sensitivity to resource and
+model configurations (e.g., batching and model sharding), neces-
+sitating decoupled execution. Second, image encoding is a major
+bottleneck for TTFT, requiring efficient encoder parallelization to
+reduce both latency and HoL blocking. Finally, production multi-
+modal traffic exhibits distinct bursty patterns driven by increased
+images per request, highlighting the need for modality-aware rout-
+ing strategies to manage bursts and mitigate tail latency spikes.
+Based on these insights, we propose ModServe, a novel modu-
+lar architecture for scalable and resource-efficient LMM serving
+which directly addresses the challenges identified in our analysis.
+Take Image-Text-to-Text tasks as an example, ModServe separates
+image- and text-specific inference stages into distinct instances for
+decoupled execution. In ModServe, Image Instances handle image
+preprocessing and encoding, while Text Instances manage LLM pre-
+fill and decoding (Figure 1). Text-only requests are served by Text
+Instances, whereas image-text requests go through Image Instances
+where images are converted to tokens before being forwarded to
+Text Instances for text generation.
+ModServe’s modular architecture unlocks stage-specific opti-
+mizations. ModServe manages Image and Text Instances indepen-
+dently with stage-aware autoscaling, model sharding, and batching.
+By autoscaling the stages separately, it minimizes resource over-
+provisioning. For example, during image-driven bursts observed in
+production traffic, Image Instances can scale out independently, mak-
+ing ModServe more resource-efficient than monolithic inference
+systems. To navigate the image encoding bottleneck, ModServe
+parallelizes encoding of a single request across multiple Image In-
+stances (Figure 1), leveraging our finding that the images within a
+request do not attend to each other during encoding, and hence the
+requests can be parallelized at the image level.
+Further, to manage image-driven bursts, ModServe implements
+modality-aware request routing for Image and Text Instances. For
+example, images from image-text requests are routed to Image
+Instances with the fewest pending image tokens to encode, reducing
+HoL blocking and tail latency spikes.
+Haoran Qiu et al.
+We implement ModServe on top of a high-performance infer-
+ence system, vLLM [27], and demonstrate the effectiveness of Mod-
+Serve through extensive evaluations on a 16-server (128 GPUs)
+cluster running production LMM inference traces from Azure. Com-
+pared to state-of-the-art baselines, ModServe achieves 3.3–5.5×
+higher throughput under static allocation and reduces LMM
+serving cost by 25–41.3% while meeting the P99 TTFT SLOs.
+While existing techniques like PD disaggregation have shown
+promise for optimizing LLM inference by separating prefill and
+decode phases [46, 65], they fall short for multimodal workloads.
+The unique nature of bursty and heterogeneous multimodal traffic
+observed in production makes it nontrivial to extend PD disaggrega-
+tion studied in the context of text-centric LLM inference; modality-
+specific optimizations such as parallelizing encoding, modality-
+aware routing, and stage autoscaling are crucial to meet SLOs while
+maintaining resource efficiency. Additionally, the choice of select-
+ing PD disaggregation or colocation for the LLM backend depends
+on the workload conditions and optimization targets [65]. We show
+in Section 5 that ModServe is composable with both colocated
+LLM backends (mixed PD batching) as well as PD disaggregation
+for the text nodes, and improves serving latency with the proposed
+modality-aware techniques in both LLM backend configurations.
+We focus on Image-Text-to-Text and Video-Text-to-Text (where
+videos are processed as image frame sequences [31]), but our in-
+sights extend to other multimodal scenarios, such as Audio-Text-
+to-Text tasks [23], which share similar model architectures and
+inference stages with the models we study.
+Summary. This paper makes the following contributions:
+• The first open-source dataset containing large-scale production
+LMM inference traces from Azure [16].
+• A comprehensive system characterization on LMM serving, ex-
+amining performance profiles and resource utilization patterns
+across diverse multimodal workloads in both open-source LMM
+deployments and production environments.
+• Design and implementation of ModServe, a modular architec-
+ture for scalable and resource-efficient LMM serving.
+• A thorough evaluation of ModServe in a 128-GPU cluster using
+large-scale production traces.
+2 Large Multimodal Models Background
+LMMs extend text-centric LLMs by integrating multimodal under-
+standing capabilities for tasks like visual question answering [52]
+and computer-using agents [42, 45]. Figure 2 shows the typical
+pipeline of LMM inference in visual understanding tasks [25], which
+consists of three key stages: (1) image preprocessing, where raw im-
+ages are transformed into uniform-sized tiles; (2) image encoding,
+where an encoder extracts visual features and produces a sequence
+of image tokens; and (3) text generation, where an LLM backend
+processes the image and text tokens to generate output text to-
+kens. There are two dominant LMM architectures that differ in
+how the LLM backend handles image tokens and text tokens: (1)
+decoder-only (DecOnly), used in models like DeepSeek’s Janus [7],
+LLaVA-OneVision [31], InternVL [9], and NVLM-D [12]; and (2)
+cross-attention-based (CroAttn), found in Llama-3.2 Vision [11],
+2
+
+===== PDF PAGE 3 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+Output text tokens
+…
+LLM Backend
+Prefill and Decode
+Prefill and Decode
+CroAttn (Cross-attention)
+DecOnly (Decoder-only)
+Transformer Layers
+Transformer Layers Feed-forward
+Feed-forward
+Self-Attention
+256*7 tokens
+CDF
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+256*13 tokens
+729*12 tokens
+1601*4 tokens
+Llama-3.2 11B/90B
+LLaVA-OV 7B/72B
+InternVL 26B
+NVLM-D 72B
+Cross-attention
+Layer
+0K 1K 2K 3K 4K 5K 6K 7K 8K
+Number of Image Tokens per Request
+… …
+…
+Self-attention
+… Text tokens
+Figure 3: Distribution of image token count (per request) for
+open-source LMMs on ShareGPT-4o dataset [8]. Different
+LMMs (e.g., LLaVA-OV 7B and 72B) can share the same image
+encoder so the number of image tokens is the same.
+Text tokens Image tokens
+Image(s)
+Image
+Image
+Preprocessing…
+Encoding
+Image tokens
+Text
+Tokenization
+…
+Text Prompt
+Text tokens
+Figure 2: Model architecture for decoder-only and cross-
+attention-based LMMs in Image-Text-to-Text tasks [25].
+NVLM-X [12], and Flamingo [3]. In this work, we analyze six open-
+source LMMs (listed in Table 1) across these architectures, varying
+image encoder sizes (400M–6B) and LLM scales (7B–72B).
+Image Preprocessing. LMMs typically follow three preprocessing
+steps on CPU: (1) resize, rescale, pad, and normalize the raw image,
+(2) segment it into tiles [9, 11, 12] or patches [31], and (3) apply
+tile/patch-level transformations and sampling. The number of tiles
+varies, with higher image dimensions resulting in more tiles, which
+ultimately increases the number of image tokens. For example, an
+image with 896×896 pixels generates 4, 5, or 10 tiles of different
+sizes after preprocessing for six open-source LMMs (Table 1).
+Image Encoding. The image encoder takes processed image tiles
+as input and produces image tokens that are then passed to the
+language model backend. Today’s image encoders predominantly
+use the vision transformer architecture [4] to extract visual features
+from images. Table 1 shows that different LMMs use different en-
+coders [4, 9, 31, 64], leading to variations in the number of image
+tokens when running image encoders on the same ShareGPT-4o
+dataset [8] (Figure 3). This is due to differences in the number of
+tiles and image tokens generated per tile by each encoder.
+Text Generation. Image and text prompt tokens are combined and
+passed through LLM prefill and decode to generate output tokens,
+typically using one of two architectures:
+Decoder-Only (DecOnly) LMMs. An unmodified LLM backend is
+reused in DecOnly LMMs (e.g., LLaVA-OV reuses Qwen2 LLM [31]),
+processing text and image tokens uniformly (shown as the “De-
+cOnly” box in Figure 2). This works by attaching a connector [66]
+or modality-alignment module (e.g., MLP) that maps the image
+encoder output into the LLM’s token space. While valued for their
+simplicity and unified modality handling, DecOnly models often
+require long sequences for high-resolution images, resulting in
+computational inefficiencies during inference.
+Cross-Attention (CroAttn) LMMs. Unlike DecOnly LMMs, which
+leave the LLM backend unchanged, CroAttn-based models (e.g.,
+Llama-3.2 Vision) integrate cross-attention layers to process image
+tokens, treating visual inputs like a “foreign language” in the LLM
+backend. While more complex to train, they improve inference
+efficiency by avoiding full image token unrolling in the LLM de-
+coder, making them ideal for high-resolution inputs. Self-attention
+operates on text tokens, while the cross-attention layer attends to
+both text and image tokens (“CroAttn” box in Figure 2).
+SLO Metrics for LMM Inference. Production LMM serving sys-
+tems need to satisfy SLOs defined on tail latency (e.g., P99) for
+worst-case performance. These SLO metrics include Time to First
+Token (TTFT) and Time Between Tokens (TBT). TTFT measures the
+latency from query (text/images) to the first response token, critical
+for interactive applications. In contrast to text-centric LLM serv-
+ing, LMM TTFT includes the following stages of LMMs inference
+pipeline: (1) image preprocessing, (2) encoding, and (3) language
+model prefill time. TBT captures the delay between consecutive
+token generations during decoding, affecting output fluency. As
+multimodal preprocessing and encoding primarily influence TTFT,
+in this work, we focus on TTFT while leveraging state-of-the-art
+techniques [1, 46] to optimize TBT. An ideal LMM-serving system
+should meet TTFT/TBT SLOs while maximizing request throughput
+(i.e., goodput) and compute utilization (GPU cost).
+LMM Deployments Today. State-of-the-art serving frameworks [5,
+27, 62] deploy LMMs as monolithic systems to meet latency SLOs. In
+this setup, all inference components (i.e., image preprocessor, image
+encoder, and LLM backend) are co-located on the same hardware
+server as a single unit. While PD disaggregation can be applied
+within this monolithic setup to decouple prefill from decode phases
+and reduce interference during text generation, it still couples mul-
+timodal components with the prefill instances [27], preventing
+independent optimization of each component based on their dis-
+tinct resource requirements and performance characteristics. These
+tightly coupled components share uniform batching and model
+parallelism strategies across the pipeline. Table 1 details the default
+model parallelism for our open-source LMMs. While this mono-
+lithic design is straightforward to implement and common in open-
+source LMM serving, it limits flexibility and suffers from sharp
+TTFT degradation under image-heavy workloads (Figure 1).
+3 Motivation and LMM Characterization
+To further understand the limitations of monolithic deployments
+and explore unique characteristics that distinguish LMM serving
+from text-centric LLM serving, we characterize open-source LMMs
+3
+
+===== PDF PAGE 4 =====
+Haoran Qiu et al.
+Table 1: Model configurations for six representative open-source LMMs with an example input image of 896 ×896 pixels.
+LMM Model Name Abbreviation Architecture Tile Size Image Encoder (#Params) Total Image Token Size (#𝑇𝑖𝑙𝑒𝑠×#𝑇𝑜𝑘𝑒𝑛𝑠𝑃𝑒𝑟𝑇𝑖𝑙𝑒) LLM Backend (#Params) Tensor Parallelism Avgerage Accuracy
+(Open VLM Benchmark [15])
+Llama 3.2 Vision 11B [37] Llama 3.2 Vision 90B [38] LLaVA-OneVision 7B [34] LLaVA-OneVision 72B [33] InternVL-2.5 26B [10] NVLM-D 72B [13] Llama3.2-11B Llama3.2-90B LLaVA-OV-7B LLaVA-OV-72B InternVL-26B NVLM-D-72B Cross-attention Cross-attention Decoder-only Decoder-only Decoder-only Decoder-only 560×560 560×560 384×384 384×384 448×448 448×448 ViT-H/14 (630M) ViT-H/14 (630M) SigLIP (400M) SigLIP (400M) InternViT (6B) InternViT (6B) 4 ×1601 ×1 = 6404 4 ×1601 ×1 = 6404 10 ×729 ×1 = 7290 10 ×729 ×1 = 7290 5 ×256 = 1280 5 ×256 = 1280 Llama 3.1 (8B) Llama 3.1 (70B) Qwen2 (7B) Qwen2 (72B) InternLM (20B) Qwen2-Instruct (72B) TP-4 TP-8 TP-4 TP-8 TP-8 TP-8 57.8%
+63.4%
+60.1%
+68%
+71.6%
+67.6%
+Text Prompt
+Height
+CDF
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+Width
+101 102 103 104
+Image Dimension
+0 20 40 60 80 100
+Prompt Length
+Figure 4: Image dimension distribution and text prompt
+length distribution of ShareGPT-4o Image dataset [8].
+instance, 79% and 65% of TTFT in Llama3.2-11B and Llama3.2-90B
+are from image encoding. For DecOnly models such as InternVL-
+26B and NVLM-D-72B, image encoding latency accounts for 25%
+and 54% of TTFT. Second, the image encoding time depends on
+the encoder model size. For instance, scaling from SigLIP-400M
+(in LLaVA-OV-7B) to InternViT-6B (in InternVL-26B), the median
+image encoding time increases by 10×. Since connectors [66] are
+extremely small (e.g., < 0.1% of total parameters in InternVL-26B),
+they contribute negligible latency (< 0.4% of TTFT). Finally, prefill
+computation is more efficient in CroAttn models because image
+tokens are attended to only in the CroAttn layers while the majority
+of LLM backends are self-attention layers, as described in Section 2.
+Taken together, these results underline why image encoding
+emerges as a major bottleneck in multimodal model serving. First,
+the number of images per request can be substantial, especially in
+video understanding or multi-image tasks. Second, CroAttn models
+shift the computational load to the image encoder by reducing
+image-text interaction in the LLM. This lowers the computational
+load from LLM and keeps it in encoding.
+in the Image-Text-to-Text category [25]. We evaluate the perfor-
+mance and resource characteristics of heterogeneous inference
+stages under varying image inputs and model configurations (Sec-
+tion 3.1). Moreover, to understand multimodal traffic patterns at
+scale, we analyze sample production traces from one production
+LMM inference cluster at Azure (Section 3.2).
+Characterization Setup. The following is our setup:
+Models. We use six representative open-source LMMs across two dif-
+ferent architectures (DecOnly and CroAttn) as listed in Table 1. We
+deploy the models on vLLM [27] in BF16 with the default, stable PD
+colocated mode because the experimental PD disaggregated mode
+of vLLM has limited support for multimodality, and no support for
+cross-attention models. However, we later show in Section 5.4 that
+PD disaggregation is an optimization that is trivially composable
+with our design in ModServe.
+Dataset. We use the open-source ShareGPT-4o dataset [8], which
+includes 50K images of varying resolutions and text prompts from
+multimodal GPT-4o as shown in Figure 4.
+Hardware. Our setup features a DGX-A100 server with 8 NVIDIA
+A100 GPUs (80GB each) connected via NVLINK [39]. It has 96 AMD
+Epyc™ 7V12 CPU cores and 1900 GiB DRAM.
+3.1 Characterization on Open-Source LMMs
+We characterize open-source LMMs to understand how different
+inference stages impact performance and resource efficiency. Ad-
+ditionally, we compare DecOnly and CroAttn models to highlight
+the need for model-specific optimization.
+Per-stage Latency Breakdown. Figure 5 plots the split-up of TTFT
+across the three stages that comprise it; image preprocessing, image
+encoding, and LLM prefill. There are three key takeaways. First,
+image preprocessing, which occurs on the CPU, contributes mini-
+mally to the overall TTFT, while image encoding time contributes
+to a major portion in TTFT (especially for CroAttn models). For
+4
+Insight 1: A major portion of the TTFT is spent on image en-
+coding, particularly for CroAttn models, making image encoding
+optimization critical to meet TTFT SLOs.
+Compute Characteristics of LMM Stages. Image preprocessing
+on CPU and image encoding on GPU are compute-intensive pro-
+cesses. Figure 6a plots the impact of varying the number of CPU
+cores on preprocessing latency. Preprocessing is CPU-intensive
+and benefits from trivially parallelizing across cores. Both stages
+exhibit linear latency scaling with batch size, saturating compute
+without significant throughput gains from increased batching as
+shown in Figures 6b and 6c, respectively. Figure 6d further plots
+the GPU utilization metrics for a request batch size of one during
+image preprocessing and image encoding. We observe a consistent
+SM core activity near 100% during image encoding, with average
+DRAM utilization below 30%. Image encoding is, therefore, typically
+compute-bound, resembling the language model’s prefill phase [26].
+Moreover, when a request has multiple images in the input prompt
+(e.g., video workloads), there is typically no compute dependency
+between the images during image encoding; hence, image tiles can
+be parallelized across multiple encoders.
+Insight 2: Image preprocessing and encoding are both compute-
+intensive similar to LLM prefill stage. The independence of image
+computations in a multimodal request enables parallelization of
+image preprocessing and encoding across multiple instances.
+
+===== PDF PAGE 5 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+Image Preprocessing Time Image Encoding Time LLM Prefill Time TTFT (Sum of All Stages)
+Llama3.2-11B (CroAttn)
+Llama3.2-90B (CroAttn)
+LLaVA-OV-7B (DecOnly)
+InternVL-26B (DecOnly)
+NVLM-D-72B (DecOnly)
+CDF
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+101 102 103 104
+Time (ms)
+101 102 103 104
+Time (ms)
+102 103 104
+Time (ms)
+101 102 103 104
+Time (ms)
+101 102 103 104
+Time (ms)
+Figure 5: Per-stage request latency breakdown analysis across representative open-source LMMs deployed using default tensor
+parallelism (TP) as described in Table 1. TTFT (dashed line) is the sum of the latency from each inference stage.
+DRAM Access
+Median
+P99
+Time (ms)
+300
+200
+100
+0
+2.0x
+Time (ms)
+2000
+1500
+1000
+500
+0
+SM Occupancy
+Image Preprocessing
+SM Active
+Image Encoding
+Median
+P99
+1.92x
+Utilization (%)
+100
+80
+60
+40
+20
+0
+1 2 4 8
+Batch Size
+1 2 4 8
+Batch Size
+200 400 600 800 1000
+Time (ms)
+(a) Image preprocessing time
+varying CPU allocation.
+(b) Image preprocessing time
+(c) Image encoding time vary-
+(d) GPU utilization during image preprocessing
+varying batch size.
+ing batch sizes.
+and encoding.
+Figure 6: Compute characteristics of image preprocessing and encoding. Both stages are compute-bound.
+Llama-11B
+Llama-90B
+LLaVA-OV 7B
+InternVL-26B
+Image Encoding
+LLM Prefill
+NVLM-D 72B
+Linear Scaling
+TBT
+Better
+Normalized Latency
+20
+15
+10
+5
+0
+1 2 4 8
+Batch Size
+1 2 4 8
+Batch Size
+1 2 4 8
+Batch Size
+Figure 7: LMM accuracy vs. prefill/TTFT efficiency.
+Figure 8: Median latency vs. batch size per LMM stage on
+GPUs. Latency is normalized to that at batch size one.
+Insight 3: DecOnly models exhibit 10×worse LLM prefill la-
+tency than similar-sized CroAttn models, leading to less TTFT SLO
+headroom for the image encoding and thus necessitating higher
+scalability for image workloads.
+Compute characteristics of prefill and decode phases of the
+LLM backend have been well studied; the prefill phase is typically
+compute-bound, while the decode phase is memory-bound [1, 26,
+46]. However, Figure 5 shows that LLM prefill is more efficient
+in CroAttn models than in DecOnly models, resulting in reduced
+compute intensity and an interesting tradeoff we describe below.
+Latency-Accuracy Profiles across LMMs. Figure 7 shows the
+accuracy versus prefill/TTFT efficiency for different models. When
+comparing models with similar language model backend sizes
+across both architectures (e.g., Llama3.2-11B vs. LLaVA-OV-7B and
+Llama3.2-90B vs. LLaVA-OV-72B vs. NVLM-D-72B), we observe that
+CroAttn models typically have up to an order of magnitude lower
+LLM prefill time, leading to lower TTFT. However, the CroAttn
+models usually achieve 5 points lower accuracy compared to their
+DecOnly counterparts on the Open VLM leaderboard [15]. For
+example, Llama3.2-90B scores 63.4, while the similarly sized LLaVA-
+OV-72B scores 68, but with significantly higher prefill latency and
+TTFT than Llama3.2-90B.
+Impact of Batching. In today’s monolithic deployments, a single
+batch size is applied across all stages of the LMM on the GPU, which
+does not strike a balance between latency and throughput given
+heterogeneous compute characteristics observed across different
+stages. Figure 8 shows how the batch size affects the median latency
+of each LMM stage across architectures. As the batch size increases,
+the latency grows at varying rates, reflecting each stage’s differing
+sensitivity to batch size and compute intensity.
+Compute-intensive stages like image encoding and LLM prefill
+(in DecOnly models with longer image token inputs) show lim-
+ited throughput gains and rising latency beyond small batch sizes.
+In contrast, the memory-bound decode stage benefits from linear
+throughput scaling. Due to their low text token count, CroAttn
+models uniquely gain from prefill batching, diverging from tradi-
+tional LLM trends where prefill saturates compute even at a batch
+5
+
+===== PDF PAGE 6 =====
+Llama3.2-11B (CroAttn)
+NVLM-D-72B (DecOnly)
+Normalized Latency
+3
+2
+1
+0
+Image Encoding Latency
+LLM Prefill Time
+TBT
+OOM OOM
+1 2 4 8
+TP Degree
+1 2 4 8
+TP Degree
+Figure 9: Impact of the tensor parallelism (TP) degree on the
+median latency of each stage for CroAttn-based and DecOnly
+LMMs. Latency is normalized to that of TP-8.
+size of one. Notably, DecOnly model NVLM-D with fewer image
+tokens also exhibits certain benefits in batching.
+Insight 4: The effectiveness of batching varies for each LMM
+component and is model-specific. LMM request batching should
+thus be tailored to each stage.
+Impact of Parallelism. Monolith deployments also limit the flexi-
+bility of model sharding within a GPU server which is typically done
+through tensor parallelism (TP) [59]. Figure 9 shows how increasing
+TP degrees affects latency across LMM stages. In Llama3.2-11B, the
+lowest LLM prefill latency occurs at TP-8, image encoding at TP-4,
+and TBT at TP-1. At TP-8, encoding latency rises due to the tradeoff
+between compute intensity and inter-GPU communication, making
+it inefficient to split a 630M-sized encoder across 8 devices.
+In contrast, NVLM-D-72B, with a larger 6B image encoder, sees
+a 1.3×latency reduction when increasing TP from 4 to 8. However,
+this comes with diminishing returns relative to resource cost. To
+balance throughput and latency, operators can deploy two TP-4
+encoders for higher throughput or one TP-8 encoder for lower
+latency, both using eight GPUs.
+Insight 5: Treating the image encoder and LLM backend as a
+monolith limits parallelism flexibility and degrades performance.
+Decoupling them enables independent scaling and optimized effi-
+ciency through pipelining.
+3.2 Production LMM Trace Analysis
+Building on the insights from open-source LMM characterization,
+we further analyze multimodal traffic patterns at scale, leverag-
+ing production traces from one of Azure’s LMM inference clusters.
+The traces capture a sample of multi-tenant traffic, including both
+text-only and image-text requests. Our study focuses on (1) tem-
+poral and burstiness patterns and (2) heterogeneity of multimodal
+requests. We have released these multimodal inference traces at
+https://github.com/Azure/AzurePublicDataset.
+Temporal Patterns and Burstiness. Figure 10 shows the traffic
+of text-only and image-text requests separately to understand their
+dynamic behavior and overall impact on the system. The traces
+are collected over a span of one week. To understand the traffic
+patterns, we report the timeline of prompt (input) token rate, output
+token rate, request arrival rate, and input image rate. Our analysis
+reveals two key characteristics in production LMM inference:
+Haoran Qiu et al.
+Image-text Request Text-only Request
+1e6
+Prompt
+Tokens / Min
+2
+1
+0
+Output
+Tokens / Min
+10
+5
+0
+400
+QPM
+200
+0
+Images / Min
+20
+10
+0
+1e4
+1e3
+Day 1 Day 2 Day 3 Day 4 Day 5 Day 6 Day 7
+Time
+Figure 10: Aggregated prompt/out token rate, request arrival
+rates in queries per minute (QPM), and image rate for a pro-
+duction LMM inference cluster in one week.
+CDF
+1.00
+0.75
+0.50
+0.25
+0.00
+CDF
+Image-text Requests
+Text-only Requests
+1.00
+0.75
+0.50
+0.25
+0.00
+All
+Service-0
+Service-1
+Service-2
+0k 5k 10k 15k 20k
+Total Prompt Token Length
+0 50 100 150 200
+# Image per Request
+(a) Total prompt length.
+(b) #Images per request.
+Figure 11: LMM input characterization in production.
+• Diverse Arrival Patterns. Image-text requests show up to 5×
+higher prompt token rates than text-only requests. In addition,
+their peak and trough occurrences are largely independent, show-
+ing minimal correlation.
+• Image-Driven Bursts. Image-text requests experience significant
+burstiness, not only due to higher request arrival rates but also
+increased images per request (e.g., video workloads). As a result,
+existing LLM traffic prediction methods [56] (which work well
+for LLM workloads with diurnal patterns) have a high average
+prediction error rate of 79%.
+Request Heterogeneity. Figure 11a shows that prompt lengths
+vary significantly across modalities. Both image-text and text-only
+requests follow a heavy-tailed power-law distribution (𝛼=4.4 and
+2.9, respectively) where a higher 𝛼 means a heavier tail with more
+extreme events occurring more frequently. In addition, image-text
+requests have longer median prompts due to image tokens but
+shorter tails than text-only requests. Figure 11b shows that the
+number of images per request also varies significantly with a heavy
+tail. In addition, among the top three services issuing text-image
+requests, we observe high inter-service variability. Some services
+(e.g., video) process 16×more images per request than others.
+6
+
+===== PDF PAGE 7 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+Image Preprocessing Image Encoding LLM Prefill
+API
+Image Pool Manager
+Autoscaling Model Config MA-Routing
+Latency (ms)
+600
+400
+200
+0
+600
+400
+200
+0
+Attn Layer
+MLP Layer
+Cross Attn
+Cross Attn MLP
+Image Proxy
+Image Instance
+Image Instance
+…
+Model
+Profile
+GPU Nodes
+…
+Other
+Finish
+Ready
+Image Instance
+Image Instance
+Image-Text
+Req
+Text-only
+Req
+RDMA Transfer of Image Tokens
+Text Instance
+Text Instance
+0 25 50 75 100
+Image Token % in a Request
+0 25 50 75 100
+Image Token % in a Request
+…
+Figure 12: Llama3.2-11B (CroAttn) TTFT breakdown (left)
+and LLM prefill time breakdown (right) under various image-
+to-text token ratios in a request.
+Text Proxy
+Text Instance
+Text Instance
+Finish
+Text Pool Manager
+Autoscaling Model Config MA-Routing
+GPU Nodes
+…
+Model
+Profile
+Figure 13: Overview of the ModServe architecture.
+Comparing the image dimension distribution in our production
+traces with that of ShareGPT-4o image dataset [8], we observe
+similar distributions, with median image width and height around
+500 pixels and P95 exceeding 1000 pixels.
+Insight 6: Production LMM image traffic exhibits bursty behav-
+ior independent of the traffic patterns of text requests due to the
+nature of different services. Serving systems must dynamically
+scale resources to handle modality-specific bursts efficiently.
+Impact of Mixed Modality. Given LMM requests’ input hetero-
+geneity, Figure 12 shows how varying image token percentages
+within a single request affects TTFT and LLM prefill time in a
+CroAttn model Llama3.2-11B, with detailed latency breakdowns.
+DecOnly models have no prefill time variation with varying token
+ratios as image and text tokens are treated in the same manner.
+We fix the total context length of each request at 16K tokens while
+varying the percentage of image tokens by adjusting the number
+of images (0–10 images in each case with 1601 tokens per image).
+TTFT increases with the percentage of image tokens in a request
+due to the increased image encoding computation, resulting in a
+1.5×TTFT degradation when transitioning from text-only to image-
+only inputs. However, this latency gain is significantly lower than
+DecOnly models because CroAttn models attend to image tokens
+only within the CroAttn layers, resulting in reduced LLM prefill
+time (shown in green) and partially offsetting the overhead from
+image encoding. The right figure in Figure 12 further illustrates
+this by breaking down the layer-wise LLM prefill time, highlighting
+a reduction in self-attention compute (i.e., “Attn Layer” and “MLP
+Layer”) as the proportion of image tokens increases. Although the
+cross-attention computation peaks at the 50% image tokens (due
+to the dependency on both image and text tokens), it contributes
+much less than self-attention computation because there are only 4
+CroAttn layers (out of 40 layers).
+Insight 7: DecOnly models maintain consistent prefill times re-
+gardless of token modality, making total token count the key factor
+for request routing. In contrast, CroAttn models experience reduced
+prefill latency as the image token percentage increases, requiring
+a modality-aware request routing strategy that balances both text
+and image token load in multimodal traffic.
+4 ModServe Design and Implementation
+Based on our insights from the characterization study of open-
+source LMM benchmarks and production LMM workloads, we
+propose ModServe, a novel decoupled architecture for scalable and
+resource-efficient LMM serving.
+The key idea in ModServe is to separate image- and text-specific
+inference stages into distinct instances, given the need to optimize
+each stage separately (Insight 1 and 3) and enable seamless interac-
+tion between stages. Unlike monolithic infrastructures, ModServe
+enables independent optimization of each stage, improving resource
+efficiency while meeting performance SLOs. This decoupling also
+enables modality-aware request serving, addressing tail latency,
+heterogeneous bursts, and resource contention.
+Overview. Figure 13 shows ModServe’s design. A pool of Image
+Instances handles image preprocessing and encoding of image-text
+requests. The resulting image tokens are passed to a pool of Text
+Instances, which performs LLM prefill and decode operations to
+generate outputs. Text-only requests bypass the image components
+and are queued directly at the Text Instances. Two pools are managed
+by the Image and Text Pool Managers.
+ModServe adopts a hierarchical architecture inspired by Dy-
+namoLLM [56]. Onboarding any new LMMs (e.g., Llama3.2-11B)
+starts with an offline profiling phase to build model-stage profiles
+that capture how model configurations and load impact perfor-
+mance (Section 4.1). ModServe uses these profiles to guide model
+configuration and instance scaling. After model deployment, Mod-
+Serve then reconfigures resources periodically to adapt to workload
+patterns, scaling for increased image-text requests (or vice versa)
+(Section 4.2). For each request, ModServe selects the optimal LMM
+Text or Image Instances for execution (Section 4.3).
+4.1 Offline LMM Profile Generation
+When onboarding a new LMM, ModServe generates resource-
+performance profiles by characterizing the image encoder and LLM
+backend independently. This profiling runs controlled inference
+workloads with varying model parallelisms (e.g., TP-2 and TP-8),
+batch sizes, and load (i.e., image tokens per second for image en-
+coders and prompt tokens per second for LLM backends) to capture
+per-stage performance characteristics. To efficiently model perfor-
+mance across different load conditions, ModServe profiles a set of
+7
+
+===== PDF PAGE 8 =====
+representative load levels (up to the maximum throughput) and ex-
+trapolates the behavior for intermediate loads. The resulting profiles
+take load, parallelism, and batch size as inputs to predict key per-
+formance metrics, including encoding latency for Image Instances
+and prefill time and TBT for Text Instances. The Pool Managers use
+these profiles to guide model-specific or architecture-specific oper-
+ational decisions (Section 4.2): (1) pool autoscaling to meet latency
+SLOs without overprovisioning, (2) model sharding that selects the
+optimal TP degree, and (3) maximum batch sizing for each stage.
+Since multiple LMMs may share the same image encoder or
+LLM backend, ModServe minimizes overhead by reusing model
+profiles across deployments. These profiles are cached in cluster-
+local storage and synchronized via a global repository, enabling
+efficient sharing across clusters.
+4.2 Decoupled Resource Management
+ModServe’s decoupled approach to resource management stems
+from our insights on stage-specific performance disparities in batch-
+ing (Insight 4), independent scaling benefits (Insight 5), and modality-
+specific traffic patterns (Insight 6). Specifically, ModServe periodi-
+cally reconfigures resources (i.e., every five minutes to match the
+autoscaling overhead) to align with workload demands.
+The Image Pool Manager maintains a pool of Image Instances,
+which preprocess images on CPU and encode image workloads on
+GPU for image-text requests. Meanwhile, the Text Pool Manager
+manages a pool of Text Instances responsible for the prefill and
+decode stages of both image-text and text-only requests. Based
+on model profiles (Section 4.1), each manager independently opti-
+mizes pool autoscaling, model sharding, and max batch sizing to
+minimize costs while meeting performance SLOs. Since connec-
+tors are extremely small in size and contribute negligible latency
+(< 0.4% of TTFT), dedicating separate GPUs to them would un-
+derutilize resources. Instead, ModServe colocates connectors with
+the LLM backend, which accommodates cases where the connector
+consumes features from multiple encoders [66].
+Before their online operation, the initial number of Image In-
+stances (𝑁𝑖) is determined using the median image QPS multiplied
+by the median image encoding latency. The number of Text In-
+stances (𝑁𝑡) is set as 𝑁𝑖 divided by the median number of images
+per request, based on historical LMM inference traces. If no history
+is available, ModServe initially overprovisions resources to both
+Text/Image Instances to ensure reliability.
+Token-Aware Pool Autoscaling. The Pool Managers dynamically
+scale the number of Image and Text Instances based on real-time
+workload demands. For example, a surge in image-heavy requests
+leads to more image preprocessors and encoders, while an increase
+in text requests or requests’ prompt lengths triggers the Text Pool
+Manager to scale LLM replicas to handle variations in prefill.
+The number of replicas per stage is computed as ⌈𝑀𝐿
+𝑀𝐶⌉where
+𝑀𝐿is the modality-specific load (e.g., prompt tokens/sec for Text
+Instances, image tokens/sec for Image Instances) and 𝑀𝐶is the max-
+imum capacity each stage can handle without violating SLOs, based
+on the offline LMM profiling data. Unlike traditional web service
+autoscaling, which reacts to request rates, ModServe optimizes
+scaling based on token throughput (tokens/s), capturing variations
+in both request rates and request sizes (Insight 6 and Figure 11a).
+Haoran Qiu et al.
+For Image Instances, image token counts are precomputed based
+on the static mapping from image dimensions to the number of
+tokens per image (Figure 3). Autoscaling of Text Instances is based
+on text token load in CroAttn models but total tokens in DecOnly
+models due to homogeneous self-attention across modalities. Ad-
+vanced autoscaling hysteresis prevention techniques [67] can be
+employed to avoid excessive scaling actions caused by transient
+workload fluctuations but are not covered in this paper.
+Model Sharding. The Pool Managers also determine instance shard-
+ing for optimal tensor parallelism (TP) for image encoders and LLM
+backends. Our characterization (Section 3.1) shows image encoders
+achieve peak throughput with lower TP than LLMs. Therefore, the
+model sharding degree for each instance is configured separately
+for maximum throughput while ensuring SLO attainment on TTFT
+and TBT. By decoupling the components, ModServe ensures in-
+dependent sharding, optimizing parallelism without unnecessary
+synchronization overhead.
+When scaling beyond a single GPU server, ModServe priori-
+tizes autoscaling over pipeline parallelism (PP) [53] to maximize
+throughput while avoiding communication overhead, seamlessly
+transitioning to batch-level optimizations as needed.
+Identifying Max Batch Size. For each stage, the maximum batch
+size is configured to maximize throughput while meeting latency
+SLOs. Batch sizing decisions are guided by the offline model-stage
+profiles, which predict their impact on encoding and decoding
+latencies. Image Instances may forgo batching as small max batch
+sizes often achieve optimal GPU utilization (Insight 3). In contrast,
+Text Instances batch requests when beneficial, optimizing token
+throughput during prefill/decode based on TTFT and TBT SLOs,
+particularly for CroAttn LMMs (Insight 4).
+4.3 Modality-Aware LMM Request Serving
+For each incoming LMM request, ModServe dynamically routes
+and schedules workloads to balance load across Image and Text
+Instances. The Pool Managers optimize this process to minimize
+queueing delays and improve TTFT latency.
+Request Routing Across Instances. To mitigate tail TTFT latency
+surges caused by modality-specific bursts and queuing delays, Mod-
+Serve employs a modality-aware routing strategy that balances
+image and text workloads independently. Traditional request-level
+LLM load balancing (e.g., round-robin, memory-based [57]) over-
+looks the computational intensity of image encoding (Insight 2),
+making them vulnerable to load imbalances during image bursts
+(Insight 6), leading to high tail latencies.
+Instead, ModServe routes requests by input modality. Image-text
+requests are assigned to Image Instances with the least image-token
+load. Large requests (i.e., those with more images) are consequently
+distributed across multiple Image Instances for parallel process-
+ing and encoding (Insight 2), preventing degraded batching per-
+formance that would occur if all images were routed to a single
+instance. This effectively enables a form of request chunking [1],
+where images in a large request can be processed in an interleaved
+manner with other requests, reducing HoL blocking and improving
+scheduling flexibility.
+To route traffic between Text Instances, text-only requests and
+image-text requests with completed image tokens are directed to
+8
+
+===== PDF PAGE 9 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+the Text Instance with the least total pending tokens (text+image) for
+DecOnly models and the least total pending text tokens for CroAttn
+models because of the attention mechanism difference between
+the two model architectures (Insight 7). Modality-aware routing
+enables parallel image encoding and dynamically adapts to image or
+text traffic bursts, reducing queueing delays and improving TTFT,
+particularly at the tail.
+Instance Request Scheduling. At the instance level, ModServe
+minimizes resource contention between image-text and text-only
+requests with priority scheduling based on modality and prompt
+size. While decoupling isolates image and text processing, con-
+tention can still arise in Text Instances, where both request types
+share prefill processing. This issue is particularly pronounced in
+DecOnly LMMs, which exhibits lower efficiency during the prefill
+stage (Figure 8). Performance degradation occurs from increased
+batching latency for all requests, while non-batched processing
+introduces HoL blocking and high queueing delays at tails due to
+request heterogeneity (Figure 11).
+To address these challenges, ModServe replaces traditional FIFO
+scheduling–which may exacerbate HoL blocking [47, 50]–with an
+SLO-driven scheduling strategy that can prioritize shorter requests
+(e.g., text-only queries or small image-text requests with tight SLOs)
+to maintain low latency.
+Pool Managers continuously monitor SLO attainment and trigger
+pool autoscaling when the rate falls below a predefined threshold
+(default 0.99 with a sensitivity study in Section 5.3), ensuring adap-
+tive resource allocation under dynamic workloads (especially in
+cases of unpredictable traffic). ModServe can work with state-of-
+the-art batch scheduling techniques [1, 46] to optimize TBT during
+the decode stage, which we leave to future work as we do not
+observe TBT degradation in LMM characterization (Insight 4).
+Image Token Transfer. Once image encoding is complete, Mod-
+Serve transfers image tokens from Image Instances to Text Instances
+via a pull-based RDMA mechanism. Push-based approaches im-
+mediately transmit image tokens as they are generated, requiring
+premature decisions about which Text Instance should receive them
+(and all subsequent tokens). This design increases synchronization
+overhead and risks suboptimal routing, as the system operates with
+incomplete information about token counts and runtime load.
+In contrast, our pull-based design defers transfer until all im-
+age tokens for a request are ready. This many-to-one aggregation
+enables the scheduler to select the target Text Instance with full
+information, considering factors such as queue size, prefix caching,
+and payloads. Once the routing decision is made, the request carries
+RDMA addresses of the producing Image Instances, from which the
+chosen Text Instance pulls the image tokens.
+ModServe colocates Image and Text Instances in the same server
+when each Text Instance is not taking up all GPUs on a server to
+avoid image transfer overhead and unallocated idle GPUs. For ex-
+ample, it may place one TP-4 Text Instance and two TP-2 Image
+Instances within the same 8-GPU server. Unlike monolithic deploy-
+ments, colocated instances remain independently configurable and
+can serve corresponding stages of different requests independently.
+4.4 Implementation
+We implement ModServe using 5,000 lines of Python code. We
+base the Text Instance on vLLM [27] (v0.7.2), a state-of-the-art gen-
+erative model inference platform, and build the Image Instance on
+HuggingFace Transformers [24]. The modular architecture of Mod-
+Serve enables easy integration with other serving engines (e.g.,
+TensorRT [43] and DeepSpeed [5]). We use numactl to restrict CPU
+and memory usage of image preprocessing to a single NUMA node,
+which reduces memory access latency and performance variation.
+To ensure efficient GPU-to-GPU memory transfer of image tokens,
+we use PyTorch’s distributed communication with the NCCL back-
+end and GPU Direct RDMA.
+We implement the Image and Text Pool Managers as lightweight
+gRPC servers (hosted on dedicated VMs) with low memory and
+compute requirements, drawing inspiration from DynamoLLM [56].
+For failure detection and recovery, the Pool Managers use a simple
+heartbeat-based membership management protocol [17]. However,
+ModServe can be easily extended to adopt more robust leader
+election (e.g., Raft [44]) and fault-tolerance algorithms [60].
+5 Evaluation
+5.1 Experimental Setup
+Models and Workloads. We use two representative multimodal
+models, Llama3.2-11B and InternVL-26B, for CroAttn and DecOnly
+LMMs, respectively. To ensure realistic workload distribution, we
+adopt the inter-arrival timestamps of requests and the number of
+images associated with each request (ranges from 0 to 16) from the
+production LMM inference trace (Section 3.2) and reuse the LMM
+text-image dataset from Section 3.1.
+Hardware. We evaluate ModServe on a cluster with 16 DGX-A100
+servers [39] (128 GPUs). Each server has the same configuration
+as the server used in our characterization study (Section 3.1). The
+GPUs within a server are connected with NVLINK 3.0 while cross-
+server connection is via InfiniBand.
+Baselines and Systems. We compare ModServe against the state-
+of-the-art generative model inference serving system, vLLM [27],
+which supports LMM inference as a monolithic setup. We also
+evaluate ModServe with a few variants of ModServe implemented
+on top of vLLM: (1) vLLM with decoupled Image/Text Instances (i.e.,
+ModServe-Decoup), (2) ModServe-Decoup plus modality-aware
+scheduling (i.e., ModServe-Sched), and (3) ModServe-Sched plus
+modality-aware routing (i.e., ModServe), for ablation study.
+SLO Definition. We define the SLO metrics for LMM inference
+based on the TTFT/TBT during the isolated run of a single text-only
+request and text-image request (with one image) on the monolith
+baseline setup. Then, we scale the SLO metrics with a constant
+factor (i.e., SLO factor) to evaluate how ModServe performs under
+tight/relaxed SLOs (Section 5.3). The SLOs are defined on P99 tail
+latency across requests over time.
+5.2 End-to-end Performance
+Static Resource Allocation. We begin by evaluating ModServe
+under a static resource allocation setup, where a fixed number of
+servers remain active at all times without autoscaling. This setup
+9
+
+===== PDF PAGE 10 =====
+Llama3.2-11B (CroAttn)
+InternVL-26B (DecOnly)
+TTFT (s)
+10
+8
+6
+4
+2
+0
+vLLM
+ModServe-Decoup
+ModServe-Sched
+ModServe
+20
+15
+10
+5
+0
+P99 TTFT
+Avg TTFT
+750 1500 2250 3000
+QPM
+500 750 1000 1250
+QPM
+Figure 14: TTFT comparison with fixed 16 servers (128 GPUs)
+without autoscaling.
+Llama3.2-11B (CroAttn)
+InternVL-26B (DecOnly)
+Throughput (QPM)
+4K
+3K
+2K
+1K
+0
+vLLM
+ModServe-Decoup
+ModServe-Sched
+ModServe
+4 8 12 16
+Number of Servers
+4 8 12 16
+Number of Servers
+Figure 15: Maximum load meeting SLO.
+isolates the benefits of decoupling, modality-aware request schedul-
+ing, and routing from pool autoscaling (which we explore indepen-
+dently). Figure 14 shows the average and tail (P99) TTFT achieved
+by ModServe and the baselines when serving different input loads
+over fixed resources (16 servers with 128 GPUs in total). In this
+setup, vLLM (monolith) deploys 32 instances (each with TP-4) while
+the other approaches (decoupled) deploy 20 Text Instances (TP-4)
+and 48 Image Instances (TP-1).
+Compared to vLLM, statically decoupling (ModServe-Decoup)
+improves the average and P99 TTFT by 27% and 42% (for Llama3.2),
+46% and 47% (for InternVL). This is because monolithic deploy-
+ments process all modalities on shared GPU resources, leading to
+contention and inefficient utilization under imbalanced modality
+traffic. In addition, ModServe-Decoup with the same number of
+GPUs can deploy 16 extra Image Instances and enables image en-
+coding parallelization that reduces TTFT significantly compared to
+the monolithic deployment on vLLM.
+ModServe shows a more pronounced TTFT improvement over
+the monolith baseline when serving InternVL. This is because the
+monolith deployment faces resource contention with DecOnly mod-
+els due to their high prefill latency (Insight 3), which contends with
+image encoding. Additionally, InternVL’s image encoder has higher
+batching performance degradation (Insight 4) and thus benefits
+more from parallelization. Adding modality-aware request schedul-
+ing (ModServe-Sched) further reduces the average and P99 TTFT
+by 12% and 25%, modality-aware routing (ModServe) reduces the
+average and P99 TTFT by 14% and 32%, as it reduces HoL blocking
+and mitigates tail latency spikes.
+Overall, ModServe achieves the lowest TTFT across all load lev-
+els, demonstrating the effectiveness of modular inference pipelines.
+We observe similar TBT performance in all approaches due to its
+compute insensitivity (as indicated by Figure 8). Figure 15 further
+evaluates the maximum throughput under the TTFT and TBT SLO
+when varying the static resource allocation from 4 to 16 servers.
+ModServe achieves a 3.3×and 5.5×throughput improvement over
+Haoran Qiu et al.
+Workload
+Number of GPUs
+Number of GPUs
+#Images / Minute
+10K
+5K
+0
+128
+96
+64
+32
+0
+128
+96
+64
+32
+0
+Image
+Text
+100
+50
+0
+Text QPM
+Llama3.2-11B (CroAttn)
+vLLM
+ModServe
+InternVL-26B (DecOnly)
+Text Pool
+Image Pool
+12:00 16:00 20:00 00:00 04:00 08:00 12:00
+Time
+Figure 16: GPU allocation with autoscaling (up to 16 servers)
+during a one-day interval on the production traces.
+vLLM (monolith) for Llama3.2 and InternVL, respectively, which
+confirms that DecOnly models benefit more from decoupling.
+Resource Allocation with Autoscaling. We now assess how
+ModServe and vLLM (monolith) baseline handle image-driven
+bursts seen in the production trace (Figure 10). Fundamentally, to
+serve traffic bursts, a system needs to scale up the resources to meet
+the workload demand while scaling down to avoid overprovision-
+ing. Therefore, we enable autoscaling in both ModServe and vLLM
+and evaluate them on a one-day interval of the production trace that
+contains an image-driven burst. For a fair comparison, both Mod-
+Serve and vLLM (monolith) use similar SLO-driven autoscaling
+heuristics based on offline model profiling (Section 4.2).
+Figure 16 compares the number of GPUs used by ModServe and
+vLLM (monolith) to serve the image-driven burst in the production
+trace. ModServe takes 41.3% and 25% fewer GPUs compared to
+vLLM to serve Llama-3.2 (CroAttn) and InternVL (DecOnly) models
+respectively while meeting the tail latency SLOs. ModServe’s cost
+reduction is higher for Llama-3.2 (CroAttn) model because the
+increase in image tokens caused by image-driven traffic bursts does
+not overwhelm the LLM backends in CroAttn models as observed
+in its latency profile (Figure 12). However, in InternVL (DecOnly),
+the LLM backend’s latency increases with the increase in image
+tokens due to homogeneous self-attention. Therefore, to meet SLOs,
+ModServe scales up the number of Text Instances for InternVL
+more than for Llama-3.2 during image-driven bursts (light pink in
+Figure 16). Overall, ModServe’s stage-aware autoscaling prevents
+unnecessarily scaling up LLM backends (done by vLLM due to
+monolith deployment) during image-driven bursts and prevents
+resource over-provisioning.
+5.3 Sensitivity Study
+Impact of SLO Scale. Figure 17 shows the maximum through-
+put ModServe can achieve when changing the SLO scale (higher
+values refer to more relaxed SLOs). As the SLO scale increases,
+ModServe consistently outperforms the vLLM, achieving up to
+4.3×higher throughput for Llama-3.2 and 6.8×for InternVL. This
+10
+
+===== PDF PAGE 11 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+P90 TTFT
+Throughput (QPM)
+6000
+4000
+2000
+0
+4.2x
+TTFT (s)
+3.1x 2.9x
+vLLM (Monolith) ModServe
+Llama3.2-11B (CroAttn)
+3.2x InternVL-26B (DecOnly))
+4.3x
+2000
+3.5x
+1500
+4.3x
+1000
+500
+0
+Avg TTFT
+4.1x
+5.3x
+6.8x
+30
+20
+10
+0
+PD-Monolith
+PD-ModServe
+60
+40
+20
+0
+1.0 2.0 3.0 4.0 5.0
+SLO Scales
+1.0 2.0 3.0 4.0 5.0
+SLO Scales
+17 25 54 68 85
+QPM
+17 25 54 68 85
+QPM
+Figure 17: Throughput impact varying the SLO scale.
+Figure 19: TTFT improvement with ModServe from a prefill-
+decode disaggregated setup for InternVL-26B (DecOnly).
+Image-Text Req %
+Image
+90%
+70%
+50%
+30%
+10%
+Text
+4.0 6.3 29.3 41.2 52.9 48.0
+3.6 5.7 25.0 36.6 47.3 44.1
+2.9 4.9 10.5 25.6 37.6 34.9
+1.3 1.5 2.9 9.0 30.0 22.1
+1.0 1.2 1.4 1.8 6.7 4.7
+0.9 0.9 0.9 0.9 1.1 1.0
+0.3 0.3 0.2 0.2 0.1 0.1
+40
+30
+20
+10
+5
+2
+– 0
+P99 TTFT (s)
+4:48 6:40 8:32 10:24 12:16 vLLM (16)
+#Text Instances : #Image Instances
+(a) Llama3.2-11B CroAttn LMM.
+Image-Text Req %
+Image
+90%
+70%
+50%
+30%
+10%
+Text
+4.4 5.6 7.1 13.8 42.0 42.1
+3.9 4.0 4.2 8.4 37.5 35.8
+3.4 3.6 3.8 5.6 31.3 29.6
+3.3 3.2 3.6 3.8 22.9 20.4
+3.6 3.3 2.7 3.2 16.4 15.8
+3.8 3.5 2.4 2.5 12.1 11.0
+3.6 1.2 0.5 0.2 0.1 0.1
+40
+30
+20
+10
+5
+2
+– 0
+P99 TTFT (s)
+4:48 6:40 8:32 10:24 12:16 vLLM (16)
+#Text Instances : #Image Instances
+(b) InternVL-26B DecOnly LMM.
+Figure 18: Impact of image request percentage (𝑌-axis) and
+instance allocation (𝑋-axis), i.e., #Text Instances (TP4) : #Im-
+age Instances (TP1) on 8 servers (64 GPUs).
+trend highlights that ModServe better utilizes resources under the
+same latency requirements.
+Impact of Image-to-Text Instance Ratio. Figure 18 shows the
+effect of varying the ratio of Image and Text Instances on 64 GPUs
+(8 servers) along the 𝑋-axis, in comparison to vLLM monolith with
+16 instances. For instance, “4:48” denotes a configuration with 4
+Text Instances (TP-4) and 48 Image Instances (TP-1). As the ratio of
+Text Instances increases, we observe that ModServe consistently
+achieves superior TTFT performance compared to vLLM (monolith)
+until the ratio reaches 10:24. However, at 12:16, the decoupled
+configuration contains the same number of image encoders but 4
+fewer LLM backends, resulting in inferior performance. Moreover,
+reducing image encoders below the monolith baseline contradicts
+the core goal of decoupling to scale up/out the image encoders
+independently for multimodal processing.
+Impact of Image:Text Request Ratio. Figure 18 also shows the
+impact of varying image-text request percentages in the work-
+load (𝑌-axis). As this percentage increases from 10% to 90% (more
+image-heavy), TTFT for Llama-3.2 (CroAttn) increases. InternVL
+(DecOnly) follows a similar trend, except at lower Text Instance
+ratios (e.g., 4:48), where P99 TTFT decreases from 3.8 to 3.3 seconds
+due to reduced text load. This stems from DecOnly models’ poor
+prefill efficiency. For the same reason, at low image-text request
+percentages (e.g., 10%), InternVL sees a lower P99 TTFT as more
+Text Instances help distribute the text-heavy load.
+On the other hand, across all image-text request percentages,
+increasing the number of Text Instances raises P99 TTFT in Llama3.2
+due to a reduced number of Image Instances, leading to longer image
+encoding times. However, regardless of distribution, ModServe
+outperforms the monolith baseline (by up to 18.4×for Llama3.2
+and 9.2×for InternVL) when Image:Text Instance ratio exceeds 2.4,
+demonstrating its efficiency handling multimodal workloads.
+Model Architectures. Our evaluation on open-source LMMs in-
+cludes models up to 90B parameters, while production deployments
+may involve even larger model sizes affecting image encoding ratios
+in TTFT, which we defer to future work. We focus on visual LMMs
+but audio-based multimodal models [23] share similar architec-
+tures and parameter scales with vision multimodal models. We also
+note that hybrid multimodal architectures have been proposed [12],
+though no open-source hybrid models are currently available.
+5.4 Prefill-Decode Disaggregation Support
+ModServe is complementary to existing techniques for LLM back-
+end optimization, including prefill/decode (PD) disaggregation [46,
+65], which splits LLM inference into two execution phases: prefill
+and decode (token-by-token generation). Our design fully supports
+PD disaggregation, which leads to a full EPD disaggregation.
+To demonstrate this, we compare two deployment configurations
+under varying load, both incorporate PD disaggregation, deploy
+the InternVL-26B model, and use the same number of decode in-
+stances to match TBT latency (orthogonal to ModServe’s contribu-
+tions). The main difference between the two configurations comes
+in the LLM prefill instances: (1) PD-Monolith: 4 prefill instances
+are deployed, where each instance is distributed across 8 GPUs.
+Each prefill instance also hosts an image encoder for image pre-
+processing and encoding. (2) PD-ModServe: 3 prefill instances are
+deployed, each across 8 GPUs. Image encoders are fully decoupled
+from the LLM backends and run as 8 independent processes on the
+remaining GPU server. Both configurations use a total of 32 GPUs
+for image encoding and LLM prefill combined.
+This setup allows us to isolate the benefits of stage-level decou-
+pling in ModServe from PD disaggregation. Figure 19 demonstrates
+that ModServe (blue) provides additional TTFT reduction (up to
+2.8× in average TTFT and 3.2× in P90 TTFT for InternVL-26B)
+beyond what PD disaggregation alone can offer (red). The TTFT
+improvement (for both mean and P90) becomes more pronounced
+when load increases as ModServe reduces resource contention
+11
+
+===== PDF PAGE 12 =====
+Transfer Latency (ms)
+200
+150
+100
+50
+0
+IB
+Ethernet
+1000 2000 3000 4000 5000 6000 7000 8000
+#Image Tokens
+Figure 20: Image token transfer latency across token sizes
+between the image encoding and LLM prefill stages and leverages
+encoder parallelization to reduce encoding latency (Insight 2).
+5.5 Token Transfer Overhead
+Figure 20 shows the image token transfer overhead for varying-
+sized image embeddings, comparing different communication me-
+dia of using Infiniband and Ethernet. With RDMA on Infiniband,
+we observed the P99 transfer latency of image tokens per image
+request is 5 ms, which corresponds to <0.5% and <0.3% TTFT for
+CroAttn and DecOnly models, respectively. TCP over Ethernet in-
+curs significantly higher overheads, with a P50 of 100 ms and a P99
+of 180 ms. ModServe supports both communication media. When
+evaluated over TCP, ModServe achieves a 35% TTFT reduction at
+high load for InternVL-26B and an 8.4% reduction at low load com-
+pared to the monolithic baselines (with Infiniband, the reduction is
+46% and 13%, respectively, as mentioned in Section 5.2).
+6 Related Work
+LMM Characterization. Lee et al. [28] provides a comprehensive
+characterization of multimodal generation models at Meta, while we
+focus on LMMs with multimodal input (e.g., visual understanding
+models). Hou et al. [19] focus on traditional multimodal models em-
+ploying small-scale convolutional neural networks. In contrast, our
+work presents a detailed analysis of multimodal input workloads on
+both open-source LMM models and production traces, highlighting
+their unique execution and workload patterns.
+LMM Serving Optimization. Recent research has introduced
+several techniques to optimize LMM serving by addressing key
+inefficiencies in inference computation and memory usage. Inf-
+MLLM [41] employs token caching strategies and attention bias to
+maintain performance with long contexts while reducing KV cache
+memory consumption. Elastic Cache [36] utilizes an importance-
+driven cache merging strategy to prune KV caches efficiently dur-
+ing inference. Dynamic-LLaVA [22], VTW [35], and QueCC [32]
+present various vision token sparsification and compression tech-
+niques to dynamically reduce redundancy in vision tokens, espe-
+cially for video workloads. These optimizations primarily operate
+at the model level, trading off computational overhead with out-
+put quality (i.e., accuracy). They are orthogonal to our proposed
+system-level design for inference efficiency that does not impact
+model accuracy, which can further benefit from such model-level
+advancements, e.g., faster image encoding with subsampling [29].
+To optimize LMM inference, concurrent works adopt a similar
+stage decoupling idea (e.g., EPD [54] and HydraInfer [14]) and par-
+allel encoding (e.g., IRP [54]). In contrast, our work extends beyond
+12
+Haoran Qiu et al.
+stage decoupling by incorporating stage-aware model configura-
+tion, modality-aware routing, and autoscaling, rooted in insights
+from a comprehensive systems analysis of production LMM infer-
+ence workloads. In addition, our characterization and evaluation
+take a closer look at two representative LMM architectures, rather
+than being limited to decoder-only models.
+Text-Centric LLM Serving. Recent studies have delved into disag-
+gregating LLM prefill and decode phases for text-only LLM serving.
+Examples include Splitwise [46], DistServe [65], Mooncake [48], and
+MemServe [20]. Other optimizations for LLM serving include key-
+value cache management [27], continuous batching [63], request
+scheduling [1, 2, 47, 50, 57], and energy optimization [49, 55, 56].
+While these optimizations can be applied in ModServe to enhance
+LLM backend prefill and decode efficiency, our work focuses on the
+unique characteristics of multimodal models.
+7 Conclusion
+We present the first comprehensive systems analysis of LMMs on
+both open-source models and production LMM inference traces.
+Our insights lead to the design of ModServe, a scalable and resource-
+efficient LMM-serving framework that decouples inference stages
+for dynamic reconfiguration, adaptive scaling, and modality-aware
+scheduling. Evaluations show that ModServe achieves 25–41% cost
+savings compared to the state-of-the-art while efficiently serving
+production-scale LMM inference workloads.
+Acknowledgments
+This project was partially supported in part by U.S. NSF grants
+NSF-2421782, NSF-2350425, NSF-2319988, NSF-2206522, Microsoft
+Research Faculty Fellowship 8300751, and the Commonwealth Cy-
+ber Initiative (CCI), an investment in the advancement of cyber
+research, innovation, and workforce development. For more infor-
+mation about CCI, visit cyberinitiative.org.
+References
+[1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra,
+Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ramjee. 2024. Taming
+Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In Proceed-
+ings of the 18th USENIX Symposium on Operating Systems Design and Implemen-
+tation (OSDI).
+[2] Amey Agrawal, Haoran Qiu, Junda Chen, Íñigo Goiri, Chaojie Zhang, Rayyan
+Shahid, Ramachandran Ramjee, Alexey Tumanov, and Esha Choukse. 2024.
+Medha: Efficiently Serving Multi-Million Context Length LLM Inference Re-
+quests Without Approximations. arXiv preprint arXiv:2409.17264 (2024).
+[3] Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc, Antoine Miech, Iain Barr, Yana
+Hasson, Karel Lenc, Arthur Mensch, Katherine Millican, Malcolm Reynolds,
+et al. 2022. Flamingo: a Visual Language Model for Few-Shot Learning. 2024
+Conference on Neural Information Processing Systems (NeurIPS 2024) 35 (2022),
+23716–23736.
+[4] Dosovitskiy Alexey. 2020. An image is worth 16x16 words: Transformers for
+image recognition at scale. arXiv preprint arXiv: 2010.11929 (2020).
+[5] Reza Yazdani Aminabadi, Samyam Rajbhandari, Ammar Ahmad Awan, Cheng Li,
+Du Li, Elton Zheng, Olatunji Ruwase, Shaden Smith, Minjia Zhang, Jeff Rasley,
+et al. 2022. DeepSpeed-Inference: Enabling efficient inference of transformer
+models at unprecedented scale. In Proceedings of the International Conference for
+High Performance Computing, Networking, Storage and Analysis (SC).
+[6] Jun Chen, Han Guo, Kai Yi, Boyang Li, and Mohamed Elhoseiny. 2022. VisualGPT:
+Data-efficient adaptation of pretrained language models for image captioning.
+In Proceedings of the 2022 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR 2022). 18030–18040.
+[7] Xiaokang Chen, Zhiyu Wu, Xingchao Liu, Zizheng Pan, Wen Liu, Zhenda Xie,
+Xingkai Yu, and Chong Ruan. 2025. Janus-Pro: Unified Multimodal Understanding
+and Generation with Data and Model Scaling.
+
+===== PDF PAGE 13 =====
+ModServe : Modality- and Stage-Aware Resource Disaggregation for Scalable Multimodal Model Serving
+[8] Zhe Chen, Weiyun Wang, Hao Tian, Shenglong Ye, Zhangwei Gao, Erfei Cui,
+Wenwen Tong, Kongzhi Hu, Jiapeng Luo, Zheng Ma, et al. 2024. How Far Are
+We to GPT-4V? Closing the Gap to Commercial Multimodal Models with Open-
+Source Suites. arXiv preprint arXiv:2404.16821 (2024).
+[9] Zhe Chen, Jiannan Wu, Wenhai Wang, Weijie Su, Guo Chen, Sen Xing, Muyan
+Zhong, Qinglong Zhang, Xizhou Zhu, Lewei Lu, et al. 2024. InternVL: Scaling
+up vision foundation models and aligning for generic visual-linguistic tasks.
+In Proceedings of the 2024 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR 2024). 24185–24198.
+[10] Chen, Zhe and Wu, Jiannan and Wang, Wenhai and Su, Weijie and Chen, Guo
+and Xing, Sen and Zhong, Muyan and Zhang, Qinglong and Zhu, Xizhou and
+Lu, Lewei and others. 2024. HuggingFace Model: OpenGVLab/InternVL2_5-26B.
+https://huggingface.co/OpenGVLab/InternVL2_5-26B.
+[11] Jianfeng Chi, Ujjwal Karn, Hongyuan Zhan, Eric Smith, Javier Rando, Yiming
+Zhang, Kate Plawiak, Zacharie Delpierre Coudert, Kartikeya Upasani, and Ma-
+hesh Pasupuleti. 2024. Llama Guard 3 Vision: Safeguarding Human-AI Image
+Understanding Conversations. arXiv preprint arXiv:2411.10414 (2024).
+[12] Wenliang Dai, Nayeon Lee, Boxin Wang, Zhuolin Yang, Zihan Liu, Jon Barker,
+Tuomas Rintamaki, Mohammad Shoeybi, Bryan Catanzaro, and Wei Ping. 2024.
+NVLM: Open Frontier-Class Multimodal LLMs. arXiv:2409.11402 [cs.CL] https:
+//arxiv.org/abs/2409.11402
+[13] Dai, Wenliang and Lee, Nayeon and Wang, Boxin and Yang, Zhuolin and Liu,
+Zihan and Barker, Jon and Rintamaki, Tuomas and Shoeybi, Mohammad and
+Catanzaro, Bryan and Ping, Wei. 2024. HuggingFace Model: nvidia/NVLM-D-72B.
+https://huggingface.co/nvidia/NVLM-D-72B.
+[14] Xianzhe Dong, Tongxuan Liu, Yuting Zeng, Liangyu Liu, Yang Liu, Siyu Wu, Yu
+Wu, Hailong Yang, Ke Zhang, and Jing Li. 2025. HydraInfer: Hybrid Disaggre-
+gated Scheduling for Multimodal Large Language Model Serving. arXiv preprint
+arXiv:2505.12658 (2025).
+[15] Haodong Duan, Junming Yang, Yuxuan Qiao, Xinyu Fang, Lin Chen, Yuan Liu,
+Xiaoyi Dong, Yuhang Zang, Pan Zhang, Jiaqi Wang, et al. 2024. VLMEvalKit:
+An open-source toolkit for evaluating large multi-modality models. https://
+huggingface.co/spaces/opencompass/open_vlm_leaderboard. In Proceedings of
+the 32nd ACM International Conference on Multimedia.
+[16] GitHub. 2025. Azure Public Dataset: Azure LMM Inference Trace 2025. https:
+//github.com/Azure/AzurePublicDataset/tree/master.
+[17] Indranil Gupta, Tushar D Chandra, and Germán S Goldszmidt. 2001. On Scalable
+and Efficient Distributed Failure Detectors. In Proceedings of the Twentieth Annual
+ACM Symposium on Principles of Distributed Computing (PODC).
+[18] Luxi He, Xiangyu Qi, Michel Liao, Inyoung Cheong, Prateek Mittal, Danqi Chen,
+and Peter Henderson. 2025. The Deployment of End-to-End Audio Language
+Models Should Take into Account the Principle of Least Privilege. arXiv preprint
+arXiv:2503.16833 (2025).
+[19] Xiaofeng Hou, Cheng Xu, Jiacheng Liu, Xuehan Tang, Lingyu Sun, Chao Li,
+and Kwang-Ting Cheng. 2022. Characterizing and understanding end-to-end
+multi-modal neural networks on GPUs. IEEE Computer Architecture Letters 21, 2
+(2022), 125–128.
+[20] Cunchen Hu, Heyang Huang, Junhao Hu, Jiang Xu, Xusheng Chen, Tao Xie,
+Chenxi Wang, Sa Wang, Yungang Bao, Ninghui Sun, et al. 2024. MemServe:
+Context caching for disaggregated LLM serving with elastic memory pool. arXiv
+preprint arXiv:2406.17565 (2024).
+[21] Yushi Hu, Hang Hua, Zhengyuan Yang, Weijia Shi, Noah A Smith, and Jiebo Luo.
+2023. PromptCap: Prompt-guided image captioning for VQA with GPT-3. In
+Proceedings of the 2023 IEEE/CVF International Conference on Computer Vision
+(ICCV 2023). 2963–2975.
+[22] Wenxuan Huang, Zijie Zhai, Yunhang Shen, Shaoshen Cao, Fei Zhao, Xiangfeng
+Xu, Zheyu Ye, and Shaohui Lin. 2024. Dynamic-LLaVA: Efficient Multimodal
+Large Language Models via Dynamic Vision-language Context Sparsification.
+arXiv preprint arXiv:2412.00876 (2024).
+[23] HuggingFace. 2024. Audio-Text-to-Text Models. https://huggingface.co/models?
+pipeline_tag=audio-text-to-text.
+[24] HuggingFace. 2024. HuggingFace Transformers. https://huggingface.co/docs/
+transformers/en/index.
+[25] HuggingFace. 2024. Image-Text-to-Text Models. https://huggingface.co/models?
+pipeline_tag=image-text-to-text.
+[26] Aditya K Kamath, Ramya Prabhu, Jayashree Mohan, Simon Peter, Ramachandran
+Ramjee, and Ashish Panwar. 2024. Pod-attention: Unlocking full prefill-decode
+overlap for faster LLM inference. arXiv preprint arXiv:2410.18038 (2024).
+[27] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,
+Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient
+Memory Management for Large Language Model Serving with PagedAttention.
+In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP).
+[28] Yejin Lee, Anna Sun, Basil Hosmer, Bilge Acun, Can Balioglu, Changhan Wang,
+Charles David Hernandez, Christian Puhrsch, Daniel Haziza, Driss Guessous,
+et al. 2024. Characterizing and Efficiently Accelerating Multimodal Generation
+Model Inference. arXiv preprint arXiv:2410.00215 (2024).
+[29] Jie Lei, Linjie Li, Luowei Zhou, Zhe Gan, Tamara L Berg, Mohit Bansal, and
+Jingjing Liu. 2021. Less is more: ClipBERT for video-and-language learning via
+sparse sampling. In Proceedings of the IEEE/CVF conference on computer vision
+and pattern recognition. 7331–7341.
+[30] Bo Li, Yuanhan Zhang, Dong Guo, Renrui Zhang, Feng Li, Hao Zhang, Kaichen
+Zhang, Yanwei Li, Ziwei Liu, and Chunyuan Li. 2024. LLaVA-OneVision: Easy
+Visual Task Transfer. arXiv preprint arXiv:2408.03326 (2024).
+[31] Bo Li, Yuanhan Zhang, Dong Guo, Renrui Zhang, Feng Li, Hao Zhang, Kaichen
+Zhang, Peiyuan Zhang, Yanwei Li, Ziwei Liu, and Chunyuan Li. 2024. LLaVA-
+OneVision: Easy Visual Task Transfer. arXiv:2408.03326 [cs.CV] https://arxiv.
+org/abs/2408.03326
+[32] Kevin Y Li, Sachin Goyal, Joao D Semedo, and J Zico Kolter. 2024. Inference
+Optimal VLMs Need Only One Visual Token but Larger Models. arXiv preprint
+arXiv:2411.03312 (2024).
+[33] Li, Bo and Zhang, Yuanhan and Guo, Dong and Zhang, Renrui and Li, Feng
+and Zhang, Hao and Zhang, Kaichen and Li, Yanwei and Liu, Ziwei and Li,
+Chunyuan. 2024. HuggingFace Model: lmms-lab/llava-onevision-qwen2-72b-ov-
+sft. https://huggingface.co/lmms-lab/llava-onevision-qwen2-72b-ov-sft.
+[34] Li, Bo and Zhang, Yuanhan and Guo, Dong and Zhang, Renrui and Li, Feng
+and Zhang, Hao and Zhang, Kaichen and Li, Yanwei and Liu, Ziwei and Li,
+Chunyuan. 2024. HuggingFace Model: lmms-lab/llava-onevision-qwen2-7b-ov.
+https://huggingface.co/lmms-lab/llava-onevision-qwen2-7b-ov.
+[35] Zhihang Lin, Mingbao Lin, Luxi Lin, and Rongrong Ji. 2024. Boosting Multimodal
+Large Language Models with Visual Tokens Withdrawal for Rapid Inference.
+arXiv preprint arXiv:2405.05803 (2024).
+[36] Zuyan Liu, Benlin Liu, Jiahui Wang, Yuhao Dong, Guangyi Chen, Yongming Rao,
+Ranjay Krishna, and Jiwen Lu. 2025. Efficient inference of vision instruction-
+following models with elastic cache. In European Conference on Computer Vision
+(ECCV).
+[37] Meta AI. 2024. HuggingFace Model: meta-llama/Llama-3.2-11B-Vision-Instruct.
+https://huggingface.co/meta-llama/Llama-3.2-11B-Vision-Instruct.
+[38] Meta AI. 2024. HuggingFace Model: meta-llama/Llama-3.2-90B-Vision-Instruct.
+https://huggingface.co/meta-llama/Llama-3.2-90B-Vision-Instruct.
+[39] Microsoft Azure. 2024. Azure VM NDm-A100-v4 sizes series.
+https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/gpu-
+accelerated/ndma100v4-series.
+[40] Ron Mokady, Amir Hertz, and Amit H Bermano. 2021. ClipCap: CLIP Prefix for
+Image Captioning. arXiv preprint arXiv:2111.09734 (2021).
+[41] Zhenyu Ning, Jieru Zhao, Qihao Jin, Wenchao Ding, and Minyi Guo. 2024. Inf-
+MLLM: Efficient Streaming Inference of Multimodal Large Language Models on
+a Single GPU. arXiv preprint arXiv:2409.09086 (2024).
+[42] Runliang Niu, Jindong Li, Shiqi Wang, Yali Fu, Xiyu Hu, Xueyuan Leng, He Kong,
+Yi Chang, and Qi Wang. 2024. ScreenAgent: A Vision Language Model-Driven
+Computer Control Agent. arXiv preprint arXiv:2402.07945 (2024).
+[43] NVIDIA. 2024. NVIDIA TensoRT. https://github.com/NVIDIA/TensorRT.
+[44] Diego Ongaro and John Ousterhout. 2014. In Search of An Understandable
+Consensus Algorithm. In Proceedings of the 2014 USENIX Conference on USENIX
+Annual Technical Conference (ATC).
+[45] OpenAI. 2025. Computer-Using Agent: Introducing a universal interface for AI to
+interact with the digital world. https://openai.com/index/computer-using-agent.
+[46] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed
+Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient generative LLM inference
+using phase splitting. In Proceedings of the ACM/IEEE 51st Annual International
+Symposium on Computer Architecture (ISCA).
+[47] Archit Patke, Dhemath Reddy, Saurabh Jha, Haoran Qiu, Christian Pinto, Chandra
+Narayanaswami, Zbigniew Kalbarczyk, and Ravishankar Iyer. 2024. Queue
+Management for SLO-Oriented Large Language Model Serving. In Proceedings
+of the 15th ACM Symposium on Cloud Computing (SoCC).
+[48] Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei Wu, Weimin
+Zheng, and Xinran Xu. 2024. Mooncake: A KVCache-centric Disaggregated
+Architecture for LLM Serving. arXiv preprint arXiv:2407.00079 (2024).
+[49] Haoran Qiu, Weichao Mao, Archit Patke, Shengkun Cui, Saurabh Jha, Chen
+Wang, Hubertus Franke, Zbigniew Kalbarczyk, Tamer Başar, and Ravishankar K.
+Iyer. 2024. Power-aware Deep Learning Model Serving with 𝜇-Serve. In USENIX
+Annual Technical Conference (USENIX ATC 2024).
+[50] Haoran Qiu, Weichao Mao, Archit Patke, Shengkun Cui, Saurabh Jha, Chen Wang,
+Hubertus Franke, Zbigniew T. Kalbarczyk, Tamer Başar, and Ravishankar K. Iyer.
+2024. Efficient Interactive LLM Serving with Proxy Model-based Sequence Length
+Prediction. In The 5th International Workshop on Cloud Intelligence / AIOps at
+ASPLOS 2024.
+[51] Dustin Schwenk, Apoorv Khandelwal, Christopher Clark, Kenneth Marino, and
+Roozbeh Mottaghi. 2022. A-OKVQA: A benchmark for visual question answering
+using world knowledge. In Proceedings of the European Conference on Computer
+Vision (ECCV).
+[52] Zhenwei Shao, Zhou Yu, Meng Wang, and Jun Yu. 2023. Prompting large language
+models with answer heuristics for knowledge-based visual question answering.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recog-
+nition (CVPR 2023).
+13
+
+===== PDF PAGE 14 =====
+Haoran Qiu et al.
+[53] Mohammad Shazeer et al. 2020. Megatron-LM: Training Multi-Billion Parameter
+Language Models Using Pipeline Parallelism. arXiv preprint arXiv:1909.08053
+(2020). https://arxiv.org/abs/1909.08053
+[54] Gursimran Singh, Xinglu Wang, Ivan Hu, Timothy Yu, Linzi Xing, Wei Jiang, Zhe-
+feng Wang, Xiaolong Bai, Yi Li, Ying Xiong, et al. 2024. Efficiently serving large
+multimedia models using EPD Disaggregation. arXiv preprint arXiv:2501.05460
+(2024).
+[55] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Esha Choukse, Haoran Qiu, Rodrigo
+Fonseca, Josep Torrellas, and Ricardo Bianchini. 2025. TAPAS: Thermal-and
+Power-Aware Scheduling for LLM Inference in Cloud Platforms. In Proceedings of
+the 30th ACM International Conference on Architectural Support for Programming
+Languages and Operating Systems (ASPLOS). 1266–1281.
+[56] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep Torrellas, and Esha Choukse.
+2025. DynamoLLM: Designing LLM Inference Clusters for Performance and
+Energy Efficiency. In Proceedings of the IEEE International Symposium on High
+Performance Computer Architecture (HPCA).
+[57] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang, Yong Li,
+and Wei Lin. 2024. Llumnix: Dynamic Scheduling for Large Language Model
+Serving. arXiv preprint arXiv:2406.03243 (2024).
+[58] Gemini Team, Petko Georgiev, Ving Ian Lei, Ryan Burnell, Libin Bai, Anmol
+Gulati, Garrett Tanzer, Damien Vincent, Zhufeng Pan, Shibo Wang, et al. 2024.
+Gemini 1.5: Unlocking multimodal understanding across millions of tokens of
+context. arXiv preprint arXiv:2403.05530 (2024).
+[59] vLLM. 2024. Distributed Inference and Serving. https://docs.vllm.ai/en/latest/
+serving/distributed_serving.html.
+[60] Cheng Wang, Xusheng Chen, Weiwei Jia, Boxuan Li, Haoran Qiu, Shixiong Zhao,
+and Heming Cui. 2018. PLOVER: Fast, Multi-core Scalable Virtual Machine
+Fault-tolerance. In Proceedings of the 15th USENIX Symposium on Networked
+Systems Design and Implementation (NSDI).
+[61] A Waswani, N Shazeer, N Parmar, J Uszkoreit, L Jones, A Gomez, L Kaiser, and
+I Polosukhin. 2017. Attention is all you need. In 2017 Conference on Neural
+Information Processing Systems (NIPS 2017).
+[62] Thomas Wolf, Lysandre Debut, Victor Sanh, Julien Chaumond, Clement De-
+langue, Anthony Moi, Pierric Cistac, Tim Rault, Rémi Louf, Morgan Funtowicz,
+Joe Davison, Sam Shleifer, Patrick von Platen, Clara Ma, Yacine Jernite, Julien Plu,
+Canwen Xu, Teven Le Scao, Sylvain Gugger, Mariama Drame, Quentin Lhoest,
+and Alexander M. Rush. 2020. Transformers: State-of-the-Art Natural Language
+Processing. In Proceedings of the 2020 Conference on Empirical Methods in Natural
+Language Processing: System Demonstrations. Association for Computational Lin-
+guistics, Online, 38–45. https://www.aclweb.org/anthology/2020.emnlp-demos.6
+[63] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-
+Gon Chun. 2022. Orca: A Distributed Serving System for Transformer-Based
+Generative Models. In Proceedings of the 16th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI).
+[64] Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and Lucas Beyer. 2023.
+Sigmoid Loss for Language Image Pre-Training. In 2023 IEEE/CVF International
+Conference on Computer Vision (ICCV).
+[65] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu,
+Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating Prefill and Decoding
+for Goodput-optimized Large Language Model Serving. In Proceedings of the 18th
+USENIX Symposium on Operating Systems Design and Implementation (OSDI).
+[66] Xun Zhu, Zheng Zhang, Xi Chen, Yiming Shi, Miao Li, and Ji Wu. 2025. Connector-
+S: A Survey of Connectors in Multi-modal Large Language Models. arXiv preprint
+arXiv:2502.11453 (2025).
+[67] Ding Zou, Wei Lu, Zhibo Zhu, Xingyu Lu, Jun Zhou, Xiaojin Wang, Kangyu
+Liu, Kefan Wang, Renen Sun, and Haiqing Wang. 2024. OptScaler: A Collabora-
+tive Framework for Robust Autoscaling in the Cloud. Proceedings of the VLDB
+Endowment 17, 12 (Aug. 2024), 4090–4103. doi:10.14778/3685800.3685829
+14

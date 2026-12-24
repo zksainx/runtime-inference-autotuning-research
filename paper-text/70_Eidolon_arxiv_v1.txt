@@ -1,0 +1,1905 @@
+Source: 70_Eidolon_arxiv_v1.pdf
+Pages: 16
+
+===== PDF PAGE 1 =====
+arXiv:2612.21689v1 [cs.DC] 14 Dec 2026
+Eidolon: Accelerating OS Agent Serving with Speculative Action Execution
+Zerui Wang1,3 Qinghao Hu2 Hanjing Wang3 Haojie Duanmu1,3 Haoran Xu1,3
+Jihu Guo3,4 Xingcheng Zhang3 Dahua Lin3,5 Peng Sun6 Rong Chen1
+1Shanghai Jiao Tong University 2MIT 3Shanghai Artificial Intelligence Laboratory
+4Fudan University 5The Chinese University of Hong Kong 6Unaffiliated
+Abstract
+OS agents, also known as computer-use agents, drive
+desktop applications through a sequential loop that waits for
+desktop execution at each step. Existing optimizations acceler-
+ate model inference or interleave concurrent tasks, improving
+throughput without reducing desktop execution time. Our
+key insight is that although thinking tokens dominate policy
+generation, the next GUI action can often be determined by
+the current screenshot and history before thinking completes.
+Based on this insight, we present Eidolon, an OS agent
+serving system that hides desktop execution latency by
+overlapping speculative action execution with ongoing
+policy thinking. Eidolon co-designs two components. First,
+DraftCore piggybacks activated-LoRA drafters onto the
+policy’s frozen weights and prefix KV cache to generate
+candidate actions early with minimal decoding overhead.
+Second, MirrorDesk introduces a new OS primitive, dfork
+(desktop fork), to isolate speculative execution until policy
+verification by directly reusing the shared guest kernel and du-
+plicating only desktop processes and their associated state via
+copy-on-write. Evaluations on OSWorld show that Eidolon
+speeds up step execution by up to 1.44×, reaching 89–93%
+of the zero-overhead overlap bound without compromising
+task success. Moreover, MirrorDesk forks desktops within
+62 ms, 8.8–48.2×faster than existing sandbox cloning.
+1 Introduction
+OS agents, also known as computer-use agents, use vision-
+language models (VLMs) to automate desktop software
+by interpreting screenshots and issuing actions through
+graphical user interfaces (GUIs) [4, 40, 51, 54]. This visual
+interface enables diverse tasks, including editing documents,
+managing spreadsheets, and moving data across apps [4, 36].
+Advances in VLMs make OS agents a growing AI workload
+in interactive assistants and automated workflows [5, 54].
+To complete a task, an OS agent runs a multi-step loop
+between a VLM (the policy) served by an LLM inference
+engine and a desktop in an isolated sandbox. In each step,
+the policy processes a sliding window of recent screenshots,
+generates hundreds to thousands of thinking tokens, and
+100
+CDF (%)
+50
+0
+Kimi-K3.1 Qwen3.8-27B DS-V4 Flash Qwen3.5-122B GLM-5.3
+Step Time (s)
+9
+6
+3
+0
+Desktop Policy
+37% 39% 40% 42% 49%
+0 2 4 6
+Task Time (min)
+(a) Task completion time
+Kimi
+K3.1
+Qwen
+27B
+DS-V4
+Flash
+Qwen
+122B
+(b) Mean step breakdown
+GLM
+5.3
+Fig. 1: Task completion time and step breakdown on 40 OSWorld
+tasks [13, 34, 41, 42, 61]. (a) Task time CDF across five open-weight
+VLMs. (b) Mean step breakdown across the same five models.
+emits a concise structured action of a few dozen tokens, such
+as click(x,y). The desktop executes this parsed action and
+returns the next screenshot to the policy until completion.
+Unfortunately, OS agent tasks incur high end-to-end
+latency. On 40 OSWorld tasks with five open-weight VLMs,
+completing a task takes 1.7–3.1 min on average and up to
+6.4 min (Fig. 1a), while each step takes 5.8–7.6 s (Fig. 1b).
+Specifically, policy generation takes 3.0–4.8 s, dominated
+by thinking tokens, while desktop execution remains nearly
+constant at 2.8 s (37–49%). The two stages are executed
+sequentially at each step.
+Each GUI action triggers asynchronous updates and
+UI rendering whose effects do not appear immediately.
+Runtimes [5, 54] therefore wait for a post-action settling
+interval, such as 2 s in OSWorld. This interval is necessary
+because desktop applications lack a uniform completion
+signal, and premature capture observes stale or partially
+rendered interfaces that reduce task success or require
+additional corrective steps [3, 16]. Consequently, desktop
+execution time itself cannot simply be reduced.
+Inference optimizations [22, 29, 59, 62] accelerate only pol-
+icy generation, leaving desktop execution latency unchanged.
+Cross-task interleaving [1, 30, 32], on the other hand, sched-
+ules other tasks on the GPU during desktop execution. While
+this improves overall throughput, each task still waits for its
+own desktop execution, leaving its task completion time un-
+changed or even longer under heavy batching. The root cause
+of both limitations is that policy generation and desktop execu-
+tion remain strictly sequential within each step. Because the
+1
+
+===== PDF PAGE 2 =====
+confirmed action is emitted only after thinking finishes, desk-
+top execution cannot start before policy generation completes.
+In this paper, we argue that this strict sequential execution
+within each step is overly conservative. Although thinking is
+essential for harder planning or recovery steps, we observe
+that the GUI action in many steps (e.g., clicking Save af-
+ter typing a filename) is already determined by the current
+screenshot and history (key insight). Our OSWorld study on
+Qwen3.8-27B shows that actions generated directly without
+thinking match those with full thinking on 60.1% of steps and
+reduce median generation latency from 3.91 s to 0.96 s (§2.2).
+Therefore, on these steps, desktop execution can start earlier
+without waiting for policy thinking, offering an opportunity
+to substantially reduce step latency. However, because the
+system cannot tell in advance whether a given step requires
+thinking, full policy generation must still run on every step to
+verify the action and preserve task accuracy.
+Our approach: speculative action execution. Based on this
+insight, we propose Eidolon, an OS agent serving system that
+overlaps desktop execution with policy generation via spec-
+ulative action execution. While the policy generates thinking
+tokens, a drafter emits a candidate action early, and the sand-
+box executes it on an isolated desktop branch in parallel with
+remaining policy generation. Forking the source desktop into
+a branch is necessary because unverified GUI actions modify
+desktop state in place and cannot be rolled back directly. The
+candidate action is then verified once the policy finishes. A
+matching branch (a hit) is promoted in place and its screenshot
+is passed to the next step without waiting. Otherwise, the mis-
+matched branch (a miss) is discarded and the confirmed action
+runs on the source desktop. To achieve end-to-end speedup,
+the system must sustain fast, accurate drafting while incurring
+minimal runtime overhead, which poses two challenges.
+First, candidate actions must be drafted early and accurately
+without interfering with ongoing policy generation. Prompt-
+ing the unmodified policy only after the current screenshot ar-
+rives incurs a 0.96 s startup latency, which shrinks the overlap
+window and limits speedup on steps with shorter policy think-
+ing. Meanwhile, achieving higher draft accuracy and stronger
+generalization requires training a dedicated drafter. However,
+a separate draft model consumes substantial GPU memory for
+model weights, while standard LoRA alters prefix activations
+and doubles the prefix KV cache. Running the drafter
+in parallel with policy generation also introduces severe
+scheduling, prefill, and kernel launch interference, increasing
+decoding latency and even causing end-to-end slowdown.
+Second, each isolated desktop branch must be created
+within tens of milliseconds to preserve the overlap window.
+However, a live GUI desktop comprises dozens of processes,
+including the window server, desktop daemons, and applica-
+tions. These processes interact via shared memory, open files,
+and sandbox kernel state. Whole-sandbox checkpoint/restore
+and VM or container cloning isolate this state, yet serial-
+ization and instance setup take hundreds of milliseconds
+to seconds. In contrast, process-level fork() clones only
+a single process. This primitive breaks inter-process GUI
+channels and shared memory, fails to isolate file writes or
+external side effects, and prevents clean in-place promotion.
+DraftCore. To address the first challenge, we design Draft-
+Core based on the observation that drafting shares the policy’s
+multimodal prompt prefix and only appends a short trigger
+suffix to generate tool arguments directly without thinking.
+Rather than using a separate model or standard LoRA, Draft-
+Core piggybacks a trained activated-LoRA (aLoRA) drafter
+onto the frozen policy and activates adapter weights only on
+that short suffix. This design preserves prefix-KV sharing
+without duplicating memory. To prevent drafting from stalling
+policy decoding, DraftCore skips redundant CPU copies
+for cached history screenshots, executes short suffix prefills
+with length-bucketed CUDA graphs, and attaches LoRA
+only to attention projections and lm_head. Once drafting
+finishes, DraftCore switches to an adapter-free CUDA graph
+so remaining policy generation incurs no adapter overhead.
+To eliminate startup latency, we further propose a lookahead
+drafter that generates candidate actions one step earlier,
+improving performance on steps with shorter policy thinking.
+MirrorDesk. To address the second challenge, we design
+MirrorDesk based on the observation that a GUI action
+modifies only user-space processes and their associated kernel
+resources, not the sandbox’s guest kernel core. Rather than
+cloning an entire sandbox, MirrorDesk introduces a new OS
+primitive dfork that duplicates only desktop processes and
+their associated resources via copy-on-write within a single
+guest kernel. We use pre-allocated address spaces and parallel
+scheduling to reduce fork latency from seconds to tens of
+milliseconds. It uses per-branch namespaces, shared memory,
+and file versions to isolate the effect of speculative action
+execution on desktop branches from the source desktop.
+We implement Eidolon on SGLang and gVisor [48,62] and
+evaluate it across three dense and MoE policies on OSWorld.
+Eidolon speeds up average step execution by up to 1.44×
+per domain and 1.23–1.28×overall without compromising
+task success. Moreover, MirrorDesk forks live desktops
+within 62 ms, outperforming existing sandbox cloning by
+8.8–48.2×. Meanwhile, DraftCore adds only 2.6% latency
+overhead to policy generation.
+2 Background and Motivation
+2.1 OS Agents and Sequential Bottlenecks
+GUI-driven OS agents [5, 26, 54, 63] execute a user task as
+a trajectory of interaction steps driven by a VLM (the pol-
+icy). At each interaction step, the policy processes the task
+instruction, textual interaction history, and the N most recent
+2
+
+===== PDF PAGE 3 =====
+Hit@1 Hit@3
+Zero-think Policy
+Shared input
+Task: Save file
+Save As
+Name: doc.txt
+Cancel Save
+History:
+type("doc.txt")
+Policy
+<think> Name is set,
+click Save </think>
+Drafter
+No thinking
+Final action
+click(Save)
+Candidate action
+click(Save)
+Fig. 2: Policy generation and action drafting without thinking. Blue
+denotes the policy, and green denotes the drafter.
+Agreement (%)
+95
+80
+65
+50
+CDF (%)
+100
+75
+50
+25
+0
+0 25 50 75 100
+Reasoning Revealed (%)
+(a) Early agreement
+0 3 6 9 12 15
+Time to Action (s)
+(b) Action readiness
+screenshots in the N-image sliding window. It then generates
+thinking tokens and emits a structured action (e.g., clicking
+coordinates, typing text, or pressing hotkeys). Each trajectory
+interacts with an isolated source desktop whose multi-process
+GUI state persists across steps [48, 54]. During desktop exe-
+cution, the desktop executes the structured action, waits for
+UI rendering or page loading to settle, and captures the next
+screenshot, while multiple trajectories share GPU inference
+engines across separate CPU workers.
+Exposed desktop execution. This sequential loop stalls every
+interaction step on desktop execution. We profile Qwen3.8-
+27B and Qwen3.5-122B-A10B on SGLang [62] with prefix
+caching across one to eight H100 GPUs over 502 steps from
+40 OSWorld tasks. Unlike synchronous API calls that re-
+turn once work completes, GUI input events such as mouse
+clicks and keystrokes return immediately upon injection. Ap-
+plication logic, window compositing, UI animations, and
+page loads continue asynchronously across multiple desktop
+processes. Even transient pixel stillness does not guaran-
+tee readiness during network fetches or background writes,
+and premature capture returns stale or partially rendered in-
+terfaces that degrade task success or trigger extra corrective
+steps and longer task completion time [2,3,16]. OS agent run-
+times [5, 54] therefore wait for a fixed post-action settling in-
+terval, such as 2 s in OSWorld, before capturing and encoding
+the next screenshot, which leaves GPUs idle on that trajectory
+and makes desktop execution an unavoidable per-step cost.
+Limits of cross-task interleaving. Interleaving concurrent
+trajectories on the engine during exposed desktop execution
+raises aggregate throughput by 3.7×and 12.3×at 4 and
+16 concurrent trajectories on Qwen3.8-27B with tensor
+parallelism (TP=2). However, interleaving never overlaps
+a trajectory’s own desktop execution with its policy gener-
+ation. Consequently, single-task completion time remains
+unimproved. Instead, batching 16 concurrent multimodal
+requests slows per-request policy decoding from 79.0 to
+47.1 tokens/s and lengthens mean step latency from 8.4 s to
+10.9 s. Shortening task completion time therefore requires
+overlapping desktop execution with policy generation within
+the same interaction step.
+Fig. 3: Action drafting without thinking on Qwen3.8-27B. (a) Ac-
+tion agreement with full policy generation across revealed fractions
+of thinking tokens. (b) CDF of time to a parsed action for action
+drafting (r=0%) versus full policy generation.
+2.2 Action Drafting without Thinking
+Intuitively, overlapping desktop execution with policy
+generation appears infeasible because the policy emits its
+structured action only at the very end of the policy response
+(Fig. 2). In our profile, thinking averages 274 tokens and
+reaches 556 at P90, whereas the structured action averages
+only 33.9 tokens. More importantly, most thinking tokens
+review overall task progress, check constraints, or plan
+subsequent steps. In contrast, the immediate structured action
+(e.g., clicking a visible menu item, focusing an address bar,
+or confirming a dialog) is already constrained by the current
+screenshot and interaction history.
+To verify this property on Qwen3.8-27B [42], we truncate
+the policy’s thinking tokens after the first r% across the
+333 states with non-empty thinking and close the thinking
+delimiter. We then check whether the top-K deduplicated
+candidate actions match the full-thinking greedy final action
+under our action matcher (§3). As shown in Fig. 3(a),
+even at r=0% via action drafting without thinking, natural
+continuation already achieves 60.1% hit@1 and 64.9% hit@3.
+Even an immediate tool call without a summary sentence
+reaches 54.9% hit@1 and 62.1% hit@3. As the revealed
+thinking prefix grows to 25% and 50%, hit@1 rises only
+gradually to 63.1% and 72.7%, because changes to the final
+action occur mostly near the end of thinking on harder steps
+involving multi-step planning or error recovery.
+Overlap window. Early agreement is useful only if a
+candidate action becomes ready early enough to run the
+2.6–2.8 s desktop execution before policy generation finishes.
+We therefore measure the wall-clock time from request
+submission to a parsed action on the same held-out states on
+Qwen3.8-27B (TP=2). As shown in Fig. 3(b), action drafting
+without thinking produces a candidate action in 0.96 s at
+the median and 1.08 s at P90, whereas full policy generation
+takes 3.91 s and 8.07 s. This gap opens a 3.0–7.0 s overlap
+window for desktop execution on most steps.
+Key insight. Desktop execution depends only on the concise
+structured action at the end of a policy response rather than
+the lengthy thinking tokens. A candidate action can often be
+3
+
+===== PDF PAGE 4 =====
+drafted from the current screenshot and interaction history
+seconds early, and verified once the policy emits its final
+action. Thus, an OS agent system can hide exposed desktop
+execution by overlapping it with policy generation.
+3 Eidolon Overview
+We design Eidolon, an OS agent serving system that hides
+exposed desktop execution behind the policy generation
+through speculative action execution. As shown in Fig. 4,
+Eidolon consists of a centralized controller and two runtime
+components. The controller manages active trajectories and
+desktop handles. On the GPU serving side, DraftCore (§4)
+colocates with the policy inside the inference engines to draft
+candidate actions via piggyback drafters and hide shifted-
+history re-prefill via proactive KV warmup during exposed
+desktop execution. On the CPU worker side, MirrorDesk (§5)
+runs inside gVisor’s user-space guest kernel (the Sentry [48])
+to execute candidate actions in isolated desktop branches
+and promote matched branches in place. It exposes four
+primitives: dfork, execute, promote, and discard.
+Hit workflow. The controller submits step k’s policy request
+to DraftCore and concurrently launches up to K draft requests
+on the same engine, optionally including a lookahead draft
+request prepared before step k’s screenshot arrives. While the
+policy is still generating its thinking tokens, a drafter emits a
+candidate action. An isolated desktop branch is immediately
+created from the source desktop to execute that candidate
+action in MirrorDesk (Fig. 5b). The emitted policy action
+is then verified against the candidates by the action matcher.
+Following EAGLE [29], it enforces lossless acceptance on
+parsed actions via exact matching under greedy decoding and
+speculative sampling under stochastic decoding, preserving
+the policy’s distribution. On a match, the controller instructs
+MirrorDesk to promote the matched branch as the new source
+desktop, discards any sibling branches asynchronously,
+and immediately advances to step k+1 using the branch’s
+captured screenshot (Fig. 5b).
+Miss handling. On a miss, speculative branches are
+discarded and the policy’s action is executed directly on the
+source desktop (Fig. 5c). If a mismatch or invalid candidate
+action is detected early, the controller cancels unfinished
+draft requests and halts branch execution.
+4 DraftCore
+Hiding desktop execution behind policy generation requires
+an accurate and fast VLM drafter, yet running such a drafter
+alongside the policy causes GPU memory contention and
+inference interference. We design DraftCore to resolve this
+challenge by piggybacking drafting on top of the policy.
+Table 1: Drafter alternatives on Qwen3.8-27B. W and KV denote
+weight and prefix-KV sharing (∗duplicates the vocabulary head).
+Share Unseen (%) Repeated (%)
+Drafter W KV @1 @2 @3 @1 @3
+Small model (8B) Full SFT (27B) MLP + Grid LM-head SFT MTP-style head ✗ ✗ ✗ ✗ ✓– ✓ ✓∗ ✓ ✗ 50.4 52.8 53.4 59.7 63.3 63.9 14.9 16.4 16.7 57.0 61.8 62.4 23.0 23.9 24.2 60.3 67.3
+76.0 81.0
+69.0 69.0
+54.3 61.7
+96.7 97.3
+Eidolon (aLoRA) ✓ ✓ 61.5 66.0 67.2 81.0 92.1
+4.1 Piggyback Action Drafting
+Action drafting without thinking (Fig. 2) involves a trade-off
+between accuracy and serving cost across existing drafter
+designs, as evaluated on Qwen3.8-27B over unseen OSWorld
+tasks and an offline repeated-task pool (Table 1). Dedicated
+8B or full-SFT 27B models improve repeated-pool accuracy
+to 60.3–76.0%, but they duplicate model weights and cannot
+directly reuse the policy’s prefix KV cache [31].
+Conversely, weight-sharing shallow heads such as MLP +
+Grid, LM-head SFT, and MTP-style head avoid separate mod-
+els yet lose prefix KV compatibility or severely overfit training
+trajectories. For instance, MTP-style head reaches 96.7% on
+the training pool but drops to 23.0% on unseen tasks.
+Activated-LoRA drafter. DraftCore uses an Activated
+LoRA (aLoRA) [18] adapter on the frozen policy to achieve
+high drafting accuracy while sharing both model weights
+and prefix KV cache (Fig. 6a). This drafter reaches 61.5%
+unseen and 81.0% repeated-pool accuracy (Table 1). Given
+the policy prompt, DraftCore forms a companion draft
+request by appending <spec_action> and the fixed tool-call
+skeleton to emit action arguments directly. Unlike standard
+LoRA [20], which modifies all tokens and invalidates the
+policy’s prefix KV cache, aLoRA activates its adapter only
+from <spec_action> onward, keeping all preceding KV states
+identical to the policy’s for in-place sharing.
+Piggyback prefill and decoding. Separate draft models and
+MTP heads maintain distinct layer weights and KV caches,
+and therefore require separate forward passes that stall policy
+decoding. In contrast, shared frozen weights and prefix KV
+pages let DraftCore batch draft and policy requests inside the
+same forward pass across prefill and decoding (Fig. 6b). Dur-
+ing prefill (Fig. 6c), the scheduler defers each draft request
+until policy prefill populates the radix cache, then matches the
+shared prefix and branches the cache key at <spec_action>.
+The draft request thus computes Q, K, and V only on the short
+suffix while attending over both the shared prefix KV and
+its own suffix KV. Active policy and draft requests execute
+together in one mixed decode batch during policy decoding
+(Fig. 6d). The attention kernel remains unmodified because
+each request’s page table maps the shared prefix pages
+alongside its private suffix pages in the unified KV pool. In
+4
+
+===== PDF PAGE 5 =====
+Fork/Promote Piggyback draft Policy Action KV warmup
+(a) No speculation
+Engine
+Source
+Engine
+Source
+Branch
+Engine
+Source
+Branch
+(b) Speculation with hits
+(c) Speculation with a miss
+Tasks Results
+Controller
+Trajectory state Two-Shot coordinator Action matcher
+requests actions branch ops screenshot
+DraftCore (§4)
+co-batched on GPU
+MirrorDesk (§5)
+Branch Promote
+Policy aLoRA drafter
+single guest kernel (Sentry)
+CoW
+B0
+S0
+Weights + prefix KV
+B1
+Fig. 4: System overview of Eidolon.
+Fig. 5: Step timelines of Eidolon across (a) sequential execution, (b)
+speculative hits, and (c) a speculative miss.
+shared prefix KV policy tokens / KV draft tokens / KV aLoRA adapter frozen weights same decode batch
+0 5 10 15
+Time (s)
+Transformer layer (×L)
+Attention
+aLoRA
+MLP lm
+head
+_
+aLoRA
+(a) Sparse aLoRA drafter
+draft req.
+policy req.
+to MirrorDesk
+decode steps
+(b) Piggyback timeline
+KV cache (Kᵀ
+, V)
+Shared prefix KV
+<spec
+Draft suffix
+action>
+_
+Q Kᵀ
+V
+skipped
+×
+Q
+policy
+draft
+×
+Policy out
+Draft out
+(c) Piggyback prefill
+(d) Piggyback decoding
+1× read
+QKV
+Weight
+Draft token
+aLoRA
+Fig. 6: Piggyback action drafting in DraftCore.
+adapted attention projections and lm_head, a segmented LoRA
+kernel is appended after the base GEMM to accumulate
+adapter updates only on draft tokens. Because LLM decoding
+is memory-bandwidth-bound on streaming frozen weights
+from HBM, this mixed decode batch reuses each HBM
+weight read across policy and draft tokens and uses otherwise
+idle GPU compute without stalling policy decoding.
+Drafter training. We train the aLoRA drafter offline across
+four stages. After collecting non-speculative policy trajec-
+tories, we construct direct action targets from the same task
+instruction, screenshots, and interaction history by stripping
+the thinking tokens. During training, the base weights
+remain frozen and cross-entropy loss is computed solely on
+the structured action tokens while masking out the prefix,
+<spec_action>, and the tool-call skeleton. The resulting
+PEFT adapter is then loaded into the inference engine.
+4.2 Making Piggyback Drafting Nearly Free
+Piggyback action drafting shares frozen base weights and
+the prefix KV cache on the GPU. However, a naive imple-
+mentation still delays policy generation due to substantial
+CPU scheduling and kernel-launch overheads. DraftCore
+eliminates this interference across three stages. First, at
+admission, lazy materialization materializes pixel tensors
+only for the new current screenshot and skips cached images
+in the N-image window to cut CPU copy overhead on the
+scheduler thread. Second, during prefill, eager execution of
+a short suffix dispatches hundreds of kernels from the CPU
+and stalls ongoing decoding [25]. We solve this problem
+by employing length-bucketed CUDA graphs for suffix
+prefill. At most one suffix prefill is admitted per batch so
+that concurrent drafts never fall back to multi-request eager
+execution. Finally, to minimize decoding latency, rank-32
+aLoRA is only attached to attention projections and lm_head,
+skipping MLP layers (Fig. 6a). Once the draft request exits,
+decoding switches from the lora graph back to the nolora
+graph, eliminating adapter overhead on solo policy steps.
+4.3 Two-Shot Lookahead Speculation
+Even with near-zero overhead, the drafter still incurs a startup
+lag at the beginning of each step, which limits overlap on
+short policy generations. Meanwhile, a larger sample budget
+of K>1 raises hit rate at the cost of extra drafting requests,
+which increase this lag and limit the overlap window.
+Two-Shot Speculation. To eliminate startup lag and improve
+hit rate, we introduce a lookahead drafter that drafts step k’s
+candidate action in advance during step k−1’s exposed desk-
+top execution before step k’s screenshot exists. We refer to
+the screenshot-grounded drafter as the sighted drafter. With a
+screenshot placeholder, the unmodified base model achieves
+only 38.0% and 17.4% offline agreement on Qwen3.8-
+27B and DeepSeek-V4 Flash, respectively. In contrast, a
+5
+
+===== PDF PAGE 6 =====
+Agreement (%)
+80
+60
+40
+20
+0
+64
+66
+45 59
+56
+41
+45%
+38
+Base (blind) Lookahead Sighted Two-Shot +Req
+Online Hit (%)
+80
+60
+40
+20
+0
+58% 66%
+17
+4
+2
+0
+Extra Req/Step
+reused KV shifted warmed KV new
+Step k sys T1 I1 T2 I2 T3 I3
+1 evict I1 & shift suffix
+Step k+1
+baseline
+sys T1 T2 I2 T3 I3 T4 I4
+reuse re-prefill history new
+900
+600
+300
+0
+Qwen3.8-27B DS-V4 Flash
+(a) Offline replay
+Blind
+Sighted
+Two-Shot
+K=1
+K=3
+K=2
+(b) Online hit and cost
+Fig. 7: Accuracy and cost of Two-Shot Speculation.
+TClone
+CR-plus
+CubeSandbox
+MirrorDesk
+2,466
+Prefill (ms)
+2 warmup in desktop exec. (to T4) I4?
+3 hit warmed KV
+Step k+1
+warmup
+sys T1 T2 I2 T3 I3 T4 I4
+(a) Sliding-window KV warmup
+SGLang Warmup
+-51%
+-47%
+3 5 8 10
+Window size (N)
+(b) Prefill latency
+Fig. 8: Proactive KV warmup mechanism and prefill latency impact.
+Committed / Active Branch CoW Parked / Drop Mapping CoW
+T0: init T1: dfork T2: execute T3a: promote
+✓ hit
+T3b: discard
+✗ miss
+1,625
+486
+Desktops
+Source
+S0
+S0
+S0
+S0
+✗
+B0
+S0
+Branch
+B0
+B0
+B0
+✗
+46.4 ms
+Freeze
+Snapshot
+State
+Mem+FS
+Resume
+0 250 500
+1500 2500
+Latency (ms)
+Sentry
+Pages
+P1
+P1
+CoW
+P1 P1′
+P1
+P1′
+P1
+P1′
+Kernel Sentry Core Scheduler VFS & IPC Read-only rootfs
+Fig. 9: Desktop fork breakdown on LibreOffice Writer.
+lightweight lookahead aLoRA adapter trained on placeholder
+prompts lifts agreement to 45.3% and 40.8% (Fig. 7a). Draft-
+Core coordinates both drafters via Two-Shot Speculation. Dur-
+ing step k−1’s desktop execution after policy generation fin-
+ishes, the controller launches the lookahead drafter in advance
+to prepare a Shot 1 candidate action. Once step k’s screenshot
+arrives at tk, MirrorDesk immediately forks the source desktop
+to execute Shot 1. Concurrently, DraftCore runs the sighted
+drafter alongside policy generation to emit a Shot 2 candidate
+action. If Shot 2 differs from Shot 1, MirrorDesk spawns a
+late sibling branch to execute Shot 2 without delaying Shot 1.
+Two-Shot Speculation raises the DeepSeek-V4 Flash hit rate
+from 45% to 66% and surpasses K=3 sighted-only sampling,
+while adding only minimal extra latency (Fig. 7b).
+Proactive KV warmup. When exposed desktop execution
+occurs on a miss, the N-image sliding window evicts the
+oldest image, shifts retained token positions, and triggers
+shifted-history re-prefill (❶ in Fig. 8a) [57]. Once this
+window (N=5) slides, cache reuse drops from 78.9% to
+13.7%, and sliding-step prefill scales 2.5×across N=3 to 10
+at TP=4 (Fig. 8b). Yet once step k’s final action is emitted,
+step k+1’s shifted prompt up to response T4 is already known
+except for screenshot I4. Proactive KV warmup is issued as a
+one-token request on the same replica while MirrorDesk runs
+desktop execution (❷). Step k+1 then hits the warmed prefix
+KV cache (❸) and prefills only I4, cutting sliding-step prefill
+by 47–51% at N=5 to 10 (Fig. 8b). Under Two-Shot Spec-
+ulation, Shot 1 already warms base KV states on standard
+Transformers. On hybrid recurrent-attention models, warmup
+runs first so that recurrent states are snapshotted for both
+Shot 1 and step k+1’s policy. On a hit with a ready screenshot,
+the controller skips warmup and issues step k+1 directly.
+Fig. 10: In-kernel desktop fork workflow in MirrorDesk.
+5 MirrorDesk
+Although DraftCore drafts candidate actions efficiently, fully
+overlapping the desktop execution still requires creating a
+desktop branch within tens of milliseconds, whereas existing
+sandbox cloning takes hundreds of milliseconds to seconds.
+To resolve this challenge, we design MirrorDesk, which
+avoids cloning an entire desktop sandbox and instead forks
+only necessary process-owned state within the same kernel.
+5.1 Limitations of Sandbox Cloning
+Fig. 9 breaks down the per-step desktop fork latency of exist-
+ing sandbox snapshot and cloning mechanisms on LibreOffice
+Writer on one shared 8-vCPU host.
+Checkpoint/restore. Vanilla host CRIU [47] fails on live
+GNOME desktops due to container /proc mounts, GTK
+inotify watches, and unlinked shared-memory segments.
+We therefore evaluate CR-plus, where gVisor’s [48] runsc
+fork –strategy=checkpoint is run over an in-memory memfd
+stream above the shared read-only rootfs. Even without
+disk I/O, CR-plus takes 1,625 ms on Writer because it spends
+903 ms to serialize the guest kernel’s 887,000 objects and
+471 ms to reconstruct them (85% of total latency).
+Copy-on-write cloning. Recent agent sandboxes apply copy-
+on-write (CoW) cloning across virtual machines or containers,
+yet a separate sandbox per step still exceeds this budget. Cube-
+Sandbox [14,46] tracks dirty VM pages via soft-dirty bits and
+reflinks XFS volumes, yet per-step checkpoint and restore
+still take 486 ms on Writer. This includes 286 ms to save dirty
+pages, 75 ms to clone storage and boot the VM, and 85 ms to
+probe readiness. Similarly, TClone [23] shares host memory
+pages across containers without disk writes, yet still requires
+6
+
+===== PDF PAGE 7 =====
+2,466 ms on Writer. This includes 1,962 ms for Btrfs snap-
+shotting and socket cleanup across the 15 GiB rootfs, 214 ms
+for CRIU restore, and 268 ms for startup.
+Root cause. These systems snapshot or boot an entire VM
+or container at every step. However, one structured action
+and its 2.0 s settling interval across OSWorld fault a median
+of only 201.7 MiB of CoW pages (13.0% of the 1.59 GiB
+desktop). They touch 374 descriptors, mappings, tasks, and
+inodes (0.56% of the guest kernel’s object graph), and write
+1.1 KiB to storage (<0.01%). Thus, the guest kernel core,
+read-only mounts, and backing memory remain unchanged
+while an action mutates only state owned by 64–78 processes.
+Key insight. A desktop branch needs a private copy only
+of the resources its processes own, not of the guest kernel
+that serves them, and must preserve sharing among processes
+within a branch while isolating writes across branches.
+5.2 In-Kernel Desktop Fork (dfork)
+Guided by this insight, MirrorDesk forks a source desktop’s
+processes and owned resources directly inside one guest
+kernel above the shared kernel core, read-only mounts, and
+backing memory file (Fig. 10). Without snapshot serialization
+or new-sandbox reconstruction, MirrorDesk cuts per-step
+desktop fork latency to 46.4 ms on Writer (Fig. 9) and
+45.8–62.0 ms across OSWorld tasks (§6.5), exposing dfork,
+execute, promote, and discard to the controller.
+Owner closure. A desktop branch must cover every process
+reachable by a structured action, not just the foreground
+application. MirrorDesk starts from the source desktop’s
+thread groups and expands the set across shared anonymous
+files, sockets, parent-child links, and sessions to form the
+owner closure (❶, Fig. 11a). This closure spans the GNOME
+shell, X server, and D-Bus daemons. Any branch request
+whose thread groups hold state without a runtime binding
+is rejected rather than copied partially. During construction,
+the closure’s thread groups are stopped, the kernel clock and
+network stack are paused, and the source desktop remains
+parked while any branch runs. Input and screenshots thus
+never reach the wrong branch. Across the closure, compact
+kernel metadata is duplicated directly, bulk private memory is
+deferred via copy-on-write, and shared memory and writable
+mounts are versioned once per branch.
+Memory and IPC state. POSIX fork() clones one process
+at a time, which breaks cross-process descriptors and drops
+MADV_DONTFORK mappings. All memory managers and file
+tables in the closure are instead duplicated together (❷,
+Fig. 11b). Each branch memory manager marks private
+mappings copy-on-write over the shared memory file while
+preserving intra-process thread sharing and MADV_DONTFORK
+regions. It also rebinds pipes, Unix sockets with queued data,
+epollsets, timers, and pending signals to the branch’s objects.
+Because private page-table CoW does not isolate shared
+memory, each inherited System V segment (e.g., 16–24 MB
+X11 MIT-SHM framebuffers) is versioned once per branch
+via 64 KB reference-counted chunks in the shared memory
+file. These chunks split lazily on write while preserving all
+process attachments within the branch (Fig. 11b, right).
+Filesystem views and versions. Per-branch host mount
+calls incur kernel lock contention under concurrency [8].
+Instead, each desktop mounts a read-only rootfs beneath an
+in-memory overlay upper layer and writable tmpfs mounts.
+It builds a private mount view in the guest kernel to prevent
+branch path updates from touching host storage or the source
+desktop. Writable tmpfs and overlay files are versioned over
+the same chunk-level CoW backing while preserving sparse
+holes, and open file descriptions, mmap regions, file locks, and
+inotify watches are rebound to branch versions.
+Fast branch materialization. Even within one guest kernel,
+instantiating 64–78 processes and over 22,000 VMAs on the
+critical path would stall dfork if host address-space setup
+and memory-tree duplication ran serially. First, rather than
+invoking host clone and ptrace handshakes during dfork,
+a standby pool of pristine empty host address spaces is
+maintained in the background (❸, Fig. 12a). Empty shells
+are popped in O(1) to bind CoW page tables directly, and
+the pool is refilled asynchronously after discard or promote.
+Second, address-space sizes are skewed between foreground
+applications with thousands of VMAs and small daemons.
+Memory-domain staging is therefore overlapped with
+filesystem and socket-graph construction, and address spaces
+are scheduled across worker threads in decreasing VMA and
+PMA order (❹, Fig. 12b) to eliminate straggler bubbles.
+5.3 Branch Isolation
+To isolate up to K concurrent branches from the parked
+source desktop at low latency, MirrorDesk combines
+per-branch guest namespaces [37] with speculative state
+versioning [35, 39] inside one guest kernel while the outer
+gVisor sandbox enforces host containment.
+Kernel-table and network isolation. Each desktop branch
+receives private PID, mount, IPC, UTS, and network
+namespaces, preserving original PIDs while hiding tasks
+across sibling branches. When Two-Shot Speculation spawns
+a late sibling branch while an earlier branch runs, MirrorDesk
+briefly pauses the kernel, excludes active sibling namespaces
+from the source desktop’s closure, and resumes all sibling
+branches concurrently. To prevent cross-branch leakage
+through shared kernel tables, an independent shared-futex
+manager is allocated per branch so that wait queues on copy-
+on-write pages never cross-wake, alongside private /proc and
+/sys views filtered by the branch’s namespaces. Each branch
+also instantiates an independent loopback stack for local
+X11, D-Bus, and web traffic. Offline sandboxes fail closed
+7
+
+===== PDF PAGE 8 =====
+1 session SHM
+init Shell Xorg
+parent socket
+socket
+Writer D-Bus
+SHM + socket
+foreground only owner closure
+(a) Owner closure
+unbound
+state
+✗ branch
+rejected
+3 Standby Pool
+Empty AS
+Empty AS
+pop
+B0 MM
+V0 V1 V2
+P0 P1 P2
+async refill after discard / promote
+(a) Standby empty address-space pool
+Host Kernel
+clone()
++ ptrace
+off dfork path
+2 S0 MM B0 MM
+S0 B0
+Shell App Shell App
+attach
+MemoryFile P0 P1 P1′ P2
+SysV SHM v0 SysV SHM v1
+P1′ copied on B0 write
+one version per branch
+(b) Copy-on-write memory and per-branch versions
+Fig. 11: Duplicating process-owned state in MirrorDesk.
+on external egress, whereas networked sandboxes serialize
+external NIC access through an exclusive per-branch lease.
+Syscall guard. Each desktop branch runs under a syscall
+guard that admits 179 modeled Linux syscalls on the fast path
+while screening multiplexed flags in clone, unshare, prctl,
+and ioctl. Any unmodeled call is rejected before modifying
+unversioned state and blocks branch promotion.
+5.4 In-Place Promote and Discard
+After policy verification completes, rejected branches are
+discarded or a matched branch is promoted in place without
+accumulating snapshot layers (T3a/b in Fig. 10). On a miss,
+discard destroys the branch’s tasks, reclaims its dirty pages
+and file versions in place, and immediately resumes the parked
+source desktop to execute the policy’s confirmed action
+without a second branch. On a match, promote verifies the
+branch’s execution receipt and syscall guard before stopping
+sibling branches and retiring the old source desktop’s thread
+groups. Unlike overlay schemes that stack a new read-only
+layer at each checkpoint [14,23], in-place promotion reclaims
+the retired source desktop’s versions directly in memory and
+keeps mount depth constant across long trajectories.
+6 Evaluation
+6.1 Experimental Setup
+Testbed. We conduct online serving experiments on an
+8-GPU Hopper server equipped with eight NVIDIA H100
+80 GB GPUs interconnected via NVSwitch, dual-socket Intel
+Xeon CPUs, and 2 TB of DRAM. Desktop environments are
+hosted on CPU worker nodes equipped with 96-thread Intel
+Xeon Gold 6442Y CPUs and 251 GiB of DRAM. DraftCore
+is built on SGLang 0.5.9 [62] and PyTorch 2.9.1 [38], and Mir-
+rorDesk runs inside our modified gVisor runsc [48] hosting
+1920 ×1080 OSWorld Ubuntu 22.04 GNOME desktops.
+Models. To cover both dense and MoE VLM architectures
+across model families and TP configurations, we evaluate
+VFS
+W1
+W2
+saved
+4 VFS / SHM Large MM Daemon MM Idle Bubble
+Mount+FD
+VFS
+Mount + SHM + FD
+D1 App MM
+W1
+App MM D
+Xorg straggler
+W2+
+Xorg D D
+serial & unsorted
+overlapped & VMA-sorted
+(b) Overlapped and VMA-weighted parallel staging
+Fig. 12: Fast branch materialization in MirrorDesk.
+Bound 27B 122B DS-V4
+Policy Prefill Desktop
+Speedup (×)
+1.8
+1.6
+1.4
+1.2
+1.0
+Ours
+Achieved
+27B
+122B
+DS-V4
+49% 48%
+42% 55%
+50% 47%
+0 50 100
+Hit Rate (%)
+(a) Amdahl bound
+0 50 100
+Step Time (%)
+(b) Step breakdown
+Fig. 13: Theoretical speedup bound and sequential step breakdown
+(N=5 images). Dashed ellipse in (a) encloses all 27 pairs.
+Qwen3.8-27B [42] (TP=4), Qwen3.5-122B-A10B (Qwen3.5-
+122B) [41] (TP=4), and DeepSeek-V4 Flash [12] (TP=8).
+Each policy is paired with rank-32 aLoRA lookahead and
+sighted drafters trained on disjoint task trajectories under
+Two-Shot Speculation with K=2.
+Workloads. Held-out OSWorld tasks are evaluated across all
+ten official OSWorld [54] domains. Each trajectory retains the
+N=5 most recent screenshots for up to 30 interaction steps at
+temperature 0.2 with a 2.0 s settling interval.
+Baselines. We compare Eidolon against five baselines:
+(1) SGLang [62] runs the standard sequential policy-then-
+desktop loop with continuous batching and asynchronous
+tool calling; (2) Eidolon-TClone [23] pairs DraftCore
+with TClone, which clones live desktops by combining
+CRIU process-tree restoration with CoW memory and
+storage sharing; (3) Eidolon-CR [47, 48] represents sandbox
+checkpoint and restore, using CR-plus (§5.1) over in-memory
+memfd to eliminate disk I/O; (4) Eidolon-Cube [14, 46] pairs
+DraftCore with CubeSandbox, which clones Firecracker
+microVMs; and (5) Eidolon-Naive pairs MirrorDesk with
+stock SGLang multi-LoRA piggyback drafting without our
+low-overhead optimizations or KV warmup.
+Theoretical speedup analysis. Speculative step speedup
+follows Amdahl’s law over the overlap-eligible time fraction
+α and the speculation hit rate h. Sequential step latency
+across our 74 held-out OSWorld trajectories is split into
+42–50% policy generation, 3% shifted-history re-prefill,
+and 47–55% desktop execution (Fig. 13b). Because
+overlapping step i hides at most min(Tpolicy,i, Tdesktop,i),
+8
+
+===== PDF PAGE 9 =====
+SGLang Eidolon-TClone Eidolon-CR Eidolon-Naive Eidolon-Cube Eidolon
+SGLang
+TClone
+CR
+Naive
+Cube
+Ours
+(d) Step Time CDF
+1.5 (a) Qwen3.8-27B (TP=4)
+Normalized Speedup (×)
+1.25
+1.0
+0.75
+1.5
+1.25
+1.0
+0.75
+1.5 1.25
+1.0
+0.75
+CDF (%)
+(b) Qwen3.5-122B-A10B (TP=4)
+(c) DeepSeek-V4 Flash (TP=8)
+CDF (%)
+100
+75
+50
+25
+0
+100
+75
+50
+25
+0
+Better
+2 4 6
+Step Time (s)
+(e) Task Time CDF
+Better
+P90
+Writer Calc Impress GIMP OS TBird VLC VSCode Multi
+0 1 2 3
+Task Time (min)
+Fig. 14: End-to-end step speedup normalized to SGLang across OSWorld (a)–(c) and latency CDFs on Qwen3.5-122B (d)–(e).
+α = ∑i min(Tpolicy,i, Tdesktop,i)/ ∑i Tseq,i stays nearly identical
+at 42.6–42.9% across all three policies and defines the unified
+zero-overhead bound S⋆(h) = 1/(1−hα) in Fig. 13(a).
+Within Eidolon’s hit-rate regime of 57.5–69.2%, the upper
+bound ranges from 1.32×to 1.50×.
+6.2 Overall Performance
+End-to-end speedup. We first evaluate end-to-end step
+speedup over SGLang across all 27 model–domain pairs
+on OSWorld (Figs. 14a–14c). Eidolon achieves mean step
+speedups of 1.28×, 1.24×, and 1.23×on Qwen3.8-27B,
+Qwen3.5-122B, and DeepSeek-V4 Flash, respectively, and
+up to 1.44×on Writer. These gains reach 89–93% of the
+theoretical overlap bound S⋆(h) (Fig. 13a) with no regression
+in any domain. Structured workflows (e.g., Writer and Calc)
+benefit the most, as routine menu interactions yield high
+Two-Shot hit rates. In contrast, speedups are more modest
+on exploratory OS and VS Code tasks (1.14–1.28×), where
+dynamic terminal and code contexts are harder to predict.
+Overall, Eidolon speeds up every evaluated OSWorld domain
+across both dense and MoE policies.
+Comparison with baselines. Eidolon outperforms all four
+speculative baselines in Figs. 14(a)–14(c), even though all
+three sandbox baselines share the same DraftCore drafters.
+Compared with Eidolon-TClone and Eidolon-CR, Eidolon
+achieves 1.26–1.39×and 1.17–1.26×faster steps on average,
+respectively. Eidolon-TClone even performs worse than
+SGLang (0.89–0.97×). This slowdown occurs because Btrfs
+snapshotting and rootfs scans in TClone, as well as in-memory
+object restoration in CR-plus, take seconds and push desktop
+forking onto the critical path. Eidolon is also 1.03–1.05×
+faster than Eidolon-Cube on average (up to 1.07×on Thunder-
+bird and Calc). Although microVM snapshots are faster than
+container checkpointing, promoted branches still incur 0.50–
+0.56 s snapshot costs, whereas MirrorDesk forks process state
+in place within one guest kernel. Compared with Eidolon-
+Naive, Eidolon achieves 1.11–1.17× faster steps across
+the three policies (up to 1.22×on GIMP). Even with Mir-
+rorDesk’s fast desktop fork, unoptimized LoRA co-batching
+and sliding-window re-prefill increase policy generation time
+and reduce the overlap benefit. To realize speculative execu-
+tion, a serving system therefore requires both low-overhead
+drafting and millisecond in-kernel desktop forking.
+Latency distributions. We next examine step-level and task-
+level latency distributions on Qwen3.5-122B (Figs. 14d–14e);
+the other two policies share a similar trend. Eidolon reduces
+median step latency by 28.1% (from 5.16 s on SGLang to
+3.71 s) while keeping P95 tail latency slightly below SGLang
+(6.03 vs. 6.12 s, Fig. 14d). This gap between median and tail
+arises because matched speculations hide desktop execution
+on most steps, whereas the upper tail consists of miss steps
+where overhead remains near zero. In contrast, Eidolon-CR
+and Eidolon-TClone offer no speedup at any percentile, and
+Eidolon-Cube lags Eidolon across matched steps. Meanwhile,
+Eidolon-Naive incurs higher P95 tail latency than SGLang
+(6.36 s) due to piggyback interference on misses. These
+per-step savings reduce mean task completion time by
+19.8% and P90 completion time by 21.8% (from 2.66 min
+to 2.08 min) across full trajectories (Fig. 14e).
+Concurrent arrival rates. We evaluate open-loop multi-task
+serving under Poisson arrivals from 0.5 to 5.0 tasks/min on
+four TP=2 Qwen3.8-27B replicas (Fig. 15), hosting up to 12
+concurrent trajectories at peak load. Using four TP=2 repli-
+cas instead of two TP=4 replicas expands total KV capacity
+for concurrent tasks, at the cost of a smaller desktop step share
+(38% vs. 48%). Eidolon maintains a 1.28–1.31×median
+step speedup over SGLang and outperforms Eidolon-CR by
+1.19–1.26×across all arrival rates (Fig. 15a). As a result,
+mean and P90 task completion times drop by 12.5–39.9%
+and 12.9–38.1% relative to SGLang (Fig. 15b). These gains
+hold even under heavy load because multimodal KV capacity
+limits active decode concurrency per replica to 1–3 requests.
+Consequently, piggyback drafting and CUDA-graph suffix
+replay avoid batching contention without an admission gate.
+Task success rate. Eidolon matches SGLang on OSWorld
+within sampling variance across all three policies (39.2% vs.
+38.8% on 27B, 44.8% vs. 44.6% on 122B, 48.5% vs. 48.3%
+on DS-V4; mean steps within 0.2).
+9
+
+===== PDF PAGE 10 =====
+Median Step (s)
+9
+6
+3
+0
+SGLang Eidolon-CR Eidolon
+Mean Task Time (s)
+135
+90
+45
+0
+Exposed Desktop Decode Prefill
+Eidolon-Naive
+Eidolon-CR
+SGLang
+Eidolon
+SGLang Eidolon
+0.5 1 2 3 4 5
+Rate (tasks/min)
+(a) Median step latency
+0.5 1 2 3 4 5
+Rate (tasks/min)
+(b) Active task time
+8
+Step Time (s)
+6
+4
+2
+0
+Writer
+Calc
+Impress
+GIMP
+OS
+TBird
+VLC
+VSCode
+(a) Per-domain breakdown
+Multi
+Shot-1
+Hit
+Shot-2
+Hit
+(b) Hit and miss
+Miss
+Step
+Fig. 15: Multi-task serving across arrival rates on Qwen3.8-27B.
+Fig. 16: Per-step latency breakdown on Qwen3.8-27B. Left and
+right bars in (a) show SGLang and Eidolon.
+Table 2: Ablation of MirrorDesk across five GUI applications.
+6.3 Performance Breakdown
+Step breakdown. Mean step latency on Qwen3.8-27B
+is decomposed into exposed desktop execution, policy
+decoding, and policy prefill across all nine OSWorld domains
+(Fig. 16a). Eidolon reduces exposed desktop execution by
+43.0–64.3% (54.0% on average) across all domains, lowering
+its average share of step latency from 47.5% under SGLang to
+28.0%. Structured editing workflows see the largest desktop
+reduction because high Two-Shot hit rates allow most actions
+to finish before policy decoding completes (Table 3). Mean-
+while, two-row piggyback batching adds only 0.22–0.44 s to
+policy decoding, while proactive KV warmup reduces policy
+prefill on sliding-window steps and critical-path promotion
+takes under 1 ms. Thus, hiding exposed desktop execution
+accounts for nearly all of the observed step speedup.
+Hit and miss steps. Fig. 16(b) divides Qwen3.8-27B steps
+into Shot-1 hits (49.6%), Shot-2 hits (19.6%), and miss
+steps (30.8%). Eidolon hides 82.4% of desktop execution
+on hit steps, reducing mean exposed desktop time from 2.77 s
+under SGLang to 0.48 s. Specifically, Shot-1 hits achieve a
+1.72×step speedup over SGLang, whereas Shot-2 hits still
+reach 1.51×. Shot-1 hits avoid drafting delay by forking
+immediately at step start, while Shot-2 hits wait only for the
+brief sighted draft before forking. Eidolon matches SGLang
+within 0.7% on miss steps, because proactive KV warmup
+offsets DraftCore’s piggyback overhead.
+In contrast, both Eidolon-Naive and Eidolon-CR suffer
+noticeable overhead on hits and misses in Fig. 16(b).
+Eidolon-Naive increases step latency by up to 24% over
+Eidolon on hit steps and by 16.8% over SGLang on miss
+steps. This slowdown stems from unoptimized LoRA
+co-batching and shifted-history re-prefill, which lengthen
+policy generation and mask the overlapped desktop execution.
+Meanwhile, Eidolon-CR leaves 1.97 s and 2.69 s of exposed
+desktop execution on Shot-1 and Shot-2 hits, respectively,
+and raises latency on misses to 6.30 s. Its slow sandbox
+restoration prevents timely overlap on hits and can extend
+beyond short policy generations on late Shot-2 misses.
+Step GPU timeline. Fig. 17 traces GPU execution within
+one sliding-window step on Qwen3.8-27B (TP=4) to explain
+how Eidolon avoids Eidolon-Naive’s slowdown and matches
+Techniques Latency (ms) Speedup
+Disk C/R (whole sandbox) 2,879.4 1.0×
++ In-memory memfd (CR-plus) 2,896.5 1.0×
++ Cross-sandbox CoW clone 515.2 5.6×
++ In-kernel desktop fork 55.3 52.1×
++ Bounded GC (MirrorDesk) 51.8 55.5×
+SGLang on misses. Without Two-Shot, Naive Piggyback
+delays policy generation by 528 ms through screenshot
+copy stalls, eager suffix prefill, and full LoRA decoding. In
+contrast, DraftCore w/o 2-Shot bounds sighted piggyback
+overhead to 68 ms (3.4% of solo policy decoding). Under full
+DraftCore, 90% of Shot 1 lookahead requests complete dur-
+ing step k−1’s desktop execution and add zero GPU cost to
+step k. For hybrid models such as Qwen3.8-27B, a preceding
+warmup request snapshots recurrent state into the radix cache
+so that step k skips the 360 ms shifted-history re-prefill. For
+standard Transformers, Shot 1’s shared-prefix prefill warms
+base KV states directly. DraftCore preserves this prefill
+saving and finishes GPU execution 292 ms earlier than Policy
+Alone because Shot 2’s overhead stays bounded at 68 ms.
+End-to-end ablation. Fig. 18 breaks down the contribution
+of each DraftCore technique on Qwen3.8-27B (TP=4)
+by enabling them incrementally over sequential serving
+with MirrorDesk. First, +One-Shot Speculation (§4.1)
+achieves a 1.22×speedup (62.5% hit rate) by piggybacking
+sighted drafting onto the policy engines without dedicated
+draft GPUs. Under an equal 8-GPU budget, four TP=2
+DraftCore replicas finish a 24-task batch 29% faster than a
+disaggregated setup dedicating two GPUs to draft models
+and six to policy replicas. Second, +Lookahead Speculation
+(§4.3) increases the hit rate to 69.2% and improves speedup
+to 1.26×. Launching Shot 1 before the new screenshot arrives
+removes drafting delay on most hit steps, while late sibling
+branches preserve Shot-2 coverage. Finally, +Warmup (§4.3)
+raises prefix KV reuse from 20.2% to 69.5% and brings
+full Eidolon to 1.28×. Each technique targets a distinct
+bottleneck, and together they realize the full end-to-end gain.
+MirrorDesk breakdown. Table 2 isolates each MirrorDesk
+design choice over Disk C/R of the whole sandbox across five
+10
+
+===== PDF PAGE 11 =====
+Re-Prefill Image Prefill Decode Draft
+Policy Alone Naive
+Piggyback
+DraftCore
+w/o 2-Shot
+DraftCore
+k-1 wait Warm+S1 8.34 ms/tok
+9.29 ms/tok
+8.34 ms/tok
+8.34 ms/tok
++68 -292 +528 ms
+ms
+ms
+0 1.0 2.0 3.0
+Step GPU Timeline (s)
+Fig. 17: Step GPU execution timeline on Qwen3.8-27B.
+Ours Desk%
+27B 122B DS-V4
+Speedup
+1.5
+1.0
+0.5
+0.0
+1.21 1.24 1.24 1.19 1.23
+80
+40
+0
+Speedup
+1.4
+1.2
+1.0
+0.8
+Ours Cube CR-plus TClone
+27B
+TP1
+27B
+TP2
+122B
+TP4
+122B
+TP8
+27B
+TP8
+(a) Policy speed
+0 0.5 1.0 1.5 2.0 2.5 3.0
+Desktop Fork Latency (s)
+(b) Latency budget
+Fig. 19: Sensitivity to policy speed and desktop fork latency. Shaded
+bands in (b) mark each sandbox’s latency.
+GUI applications on CPU worker nodes. First, storing check-
+points in host memfd (CR-plus) yields no speedup, because
+desktop fork latency is dominated by guest-kernel object
+serialization and deserialization rather than disk I/O. Second,
+cross-sandbox CoW cloning cuts mean fork latency by 5.6×
+to 515.2 ms, yet booting a fresh guest kernel per branch still
+adds over 400 ms. Finally, in-kernel desktop forking dupli-
+cates only process-owned state inside one guest kernel, reduc-
+ing latency by another 9.3×to 55.3 ms. Adding bounded GC
+prevents pause spikes over long trajectories and brings full
+MirrorDesk to a 51.8 ms mean, 55.5×faster than Disk C/R.
+6.4 Sensitivity Analysis
+We evaluate Eidolon across different policy speeds and desk-
+top fork latencies (Fig. 19).
+Different policy speeds. We evaluate Eidolon across
+different policy speeds by scaling tensor parallelism from
+TP=1 to TP=8 over five local Qwen deployments (Fig. 19a).
+Eidolon sustains 1.19–1.28× step speedups across all
+evaluated TP configurations without retuning its drafters,
+achieving the highest gains at intermediate TP settings. This
+trend stems from two opposing bounds as policy latency
+decreases while desktop execution stays fixed. At TP=1,
+slow policy generation (7.31 s) dominates step latency,
+limiting the desktop share to 27.4% and capping speedup at
+1.21×. In contrast, policy generation at TP=8 finishes before
+desktop execution completes, raising the desktop share above
+53% and leaving residual desktop time exposed.
+Different desktop fork latencies. To quantify sensitivity
+to desktop fork speed, Fig. 19(b) sweeps per-step fork
+latency up to 3 s across the three policies. Fork latency
+reduces step speedup only when it exceeds the slack between
+Step Speedup (×)
+1.5
+1.0
+0.5
+0.0
+1.22× 1.26× 1.28×
+5.82
+1.00×
+1: Baseline 2: +One-Shot 3: +Lookahead 4: +Warmup
+Step Time (s)
+6
+4
+2
+0
+4.78 4.64 4.55
+1 2 3 4
+(a) Step speedup
+1 2 3 4
+(b) Step latency
+Fig. 18: End-to-end factor ablation on Qwen3.8-27B.
+Shot 1 +Shot 2
+SGLang
+Policy
+Drafter
+Sighted
+Lookahead
+Policy
+Hit Rate (%)
+90
+60
+30
+0
+69% 65% 58%
+KV Hit (%)
+100
+50
+0
+Latency (s)
+4
+2
+0
+27B 122B DS-V4
+(a) Action hit
+27B 122B DS-V4
+(b) KV hit rate
+27B 122B DS-V4
+(c) Latency
+Fig. 20: DraftCore microbenchmarks across policies. (b) evaluates
+sliding-window steps (≥6).
+policy generation and desktop execution on hit steps. Faster
+policies leave less slack and therefore lose all speedup
+earlier: Qwen3.5-122B falls below 1.0×once fork latency
+exceeds 1.7 s, compared with 2.1 s and 2.2 s for DeepSeek-V4
+Flash and Qwen3.8-27B, respectively. Within MirrorDesk’s
+46–62 ms fork latency, all three policies retain 96–98% of
+their gain at zero fork latency. In contrast, slower sandboxes
+lose much of this benefit: CubeSandbox retains 70–82%,
+CR-plus slows down Qwen3.5-122B to 0.97×, and TClone
+reduces speedup below 1.0×across all three policies.
+6.5 Microbenchmarks
+Drafter hit rate. Fig. 20(a) breaks down DraftCore’s online
+action hit rate across all 74 OSWorld evaluation tasks (with
+domain breakdowns in Table 3). Two-Shot Speculation
+achieves overall hit rates of 69.2%, 65.0%, and 57.5% on
+Qwen3.8-27B, Qwen3.5-122B, and DeepSeek-V4 Flash,
+respectively, remaining at least 48.0% on every domain.
+Lookahead drafting in Shot 1 covers 39.2–49.6% of all steps
+with zero drafting delay, while sighted drafting in Shot 2
+adds another 18.3–21.4%. Combining both shots handles
+routine multi-step sequences in advance while still adapting
+when newly rendered menus or dialogs change the screen.
+Prefix KV hit rate. Once the N-image sliding window
+(N=5) drops the oldest screenshot at Step 6, shifted token
+positions under SGLang reduce median policy prefix KV
+reuse to around 15% on both Qwen models (Fig. 20b).
+DeepSeek-V4 Flash retains 45.8% reuse because its static
+system prefix is longer. Proactive KV warmup and Shot 1
+precompute the shifted history during desktop execution,
+restoring median policy KV reuse to 71.7–84.2% across all
+three policies and cutting median prefill latency by 2.5–5.5×.
+11
+
+===== PDF PAGE 12 =====
+1-Thread Latency (ms)
+1k
+100
+CR-plus TClone Cube DeltaBox MirrorDesk
+1k
+100
+10
+1
+Multi-Thread
+Writer
+(a) Calc
+Chrome
+OSWorld GIMP
+TBird
+GUI desktops
+REPL SWE Go Node Redis
+(b) Non-GUI sandboxes
+Fig. 21: Desktop fork marks DeltaBox failure latency against external on X11 GUIs.
+sandboxes. ×in (a)
+MM Extend Decode
+Alone Naive Ours
+Policy Delay (ms)
+600
+400
+200
+0
+528
+453
+386
+90 68
+Ratio (×)
+Slowdown 2.5
+2.0
+1.5
+1.0
+2.57×
+1.89×
+1.49×
+1.04×
+1.07×
+0.86× 0.99×
+Naive
++Lazy
++Graph
++Sparse
+(a) Sighted-draft +Full
+ablation
+1 2 Concurrent Lanes 4 8
+(B)
+(b) Batch scaling
+Fig. 23: Piggyback drafting delay ablation and batch scaling.
+Meanwhile, the scheduler populates the radix cache, reuse and prefilling only its defers Shot 2 until policy prefill
+reaching 80.1–99.4% prefix KV
+short activation suffix.
+DraftCore latency. Fig. 20(c) compares median drafting
+latency against policy generation across all three models.
+Sighted drafts complete in 0.32 s on Qwen3.8-27B and 0.26 s
+on Qwen3.5-122B (7.5×and 6.9×faster, respectively). On
+DeepSeek-V4 Flash, sighted drafts take 0.84 s (3.9×faster)
+and lookahead drafts take 0.64 s inside the preceding desktop
+execution, leaving ample time to overlap.
+Sandbox comparison. Fig. 21(a) shows that MirrorDesk
+forks live GUI desktops within 62 ms, outperforming existing
+sandboxes by 8.8–48.2×. For non-GUI workloads (Fig. 21b),
+MirrorDesk matches DeltaBox’s warm fork() fast path under
+2 ms for single-threaded tasks, and outperforms DeltaBox,
+CubeSandbox, and TClone by up to 73.4×, 114.1×, and
+357.7×on multi-threaded workloads. These gains hold
+because MirrorDesk avoids booting a VM or running CRIU
+while isolating multi-process state in one guest kernel.
+Scalability. Fig. 22 evaluates MirrorDesk’s scalability across
+memory size, concurrent desktops, and 1 →N fan-out. First,
+as workspace memory grows from 0.86 GiB to 4.51 GiB
+(Fig. 22a), MirrorDesk’s fork latency rises by only 5.2 ms (to
+53.2 ms), outperforming competing sandboxes by 7.8–48.1×
+as whole-sandbox cloning scales with memory footprint.
+Second, across M=1 to 8 concurrent desktops (Fig. 22b),
+MirrorDesk stays within 47.2–115.4 ms and outperforms
+CubeSandbox by 4.1×at M=8. In contrast, TClone degrades
+to 69.3 s under Btrfs and container lock contention. Finally,
+for N=1 to 8 parallel branches (Fig. 22c), MirrorDesk
+finishes N=8 in 0.59 s (11.5×faster than CubeSandbox).
+Latency (s)
+3
+2
+1
+0
+48.1×
+CR-plus TClone Cube MirrorDesk
+100
+10
+1
+0.1
+T/O
+1.0 2.5 4.5
+Footprint (GiB)
+(a) Desktop size
+1 2 4 8
+Concurrent (M)
+(b) Concurrency
+1 2 Fan-Out (c) 1-to-N 4 8
+(N)
+fan-out
+Fig. 22: MirrorDesk scalability across and 1 →N fan-out. T/O denotes timeout.
+desktop sizes, concurrency,
+Writer Calc Chrome GIMP TBird
+NoSpec K=1 K=2
+PSS (GiB)
+Extra 1.5
+1.0
+0.5
+0.0
+CR-plus K=1 (+1.5G)
+Host CPU (Cores)
+1.2
+0.8
+0.4
+0.0
+0 1 2 3 4
+Branches (K)
+(a) Extra host memory
+Writer
+Calc
+Chrome
+(b) Host GIMP
+TBird
+CPU utilization
+Fig. 24: Memory and CPU overhead across five GUI Table 3: Two-Shot speculation hit rate (%) across applications.
+domains.
+Policy Writer Calc Impress GIMP OS TBird VLC VSCode Multi All
+27B 79.0 78.5 61.3 122B 59.2 71.3 68.4 DS-V4 50.0 66.2 55.2 76.6 60.6 55.6 62.5 62.7 57.4 69.6 71.8 54.5 72.7 77.5 71.7 68.9 61.7 48.0 63.3 61.6 57.0 69.2
+65.0
+57.5
+6.6 Overhead Analysis
+DraftCore overhead. As shown in Fig. 23(a), DraftCore
+adds only 68 ms to the critical path (2.6% of policy gener-
+ation). Among the optimizations, +Lazy and +Graph reduce
+delay from 528 ms to 386 ms through zero-copy cache checks
+and 18 ms CUDA graphs. +Sparse provides the largest
+reduction, lowering delay to 90 ms by cutting batched kernel
+cost and capturing dual lora/nolora decode graphs. Together,
++Full reaches 68 ms and stays low under concurrency
+(Fig. 23b). DraftCore keeps policy latency at 0.86–0.99×
+of Policy Alone for B=1 to 4 as proactive KV warmup
+offsets drafting cost, and at only 1.07×at B=8. In contrast,
+Naive reaches 2.57×under eager dispatch, whereas 99% of
+DraftCore’s suffix prefills remain on CUDA graphs. Dual
+drafters and transient state use at most 0.35 GiB (0.44% of an
+80 GB GPU) via shared weights and per-step KV reclamation.
+Drafter training. Training each 29.1 M-parameter aLoRA drafter on Qwen3.8-27B takes 14.5 H100 9,004 steps. Online, fusing detached drafter only 1.8% per step.
+rank-32
+hours over
+updates adds
+MirrorDesk overhead. Fig. 24 evaluates MirrorDesk’s
+host memory and CPU usage across five GUI applications.
+Over the base desktop (K=0), MirrorDesk incurs negligible
+metadata and adds only 38.4–141.5 MiB PSS at K=1
+(Fig. 24a). Even at K=4, extra memory remains within
+12
+
+===== PDF PAGE 13 =====
+0.33–0.92 GiB, below one CR-plus clone at K=1. For host
+CPU usage (Fig. 24b), MirrorDesk increases utilization
+from 0.25 to∼0.53 cores at K=1 and∼1.06 cores at K=2,
+under 1.1% of a 96-thread worker. Both overheads remain
+modest because the source desktop stays parked while sibling
+branches share one Sentry.
+7 Related Work
+Speculative action execution. Prior systems [45, 55, 58, 60]
+speculate only on API or tool calls, while AOSpec [10] ver-
+sions filesystem state and Crab [53] runs CLI speculation atop
+container C/R. Eidolon instead targets OS agent with desktops
+and speculates on GUI actions via aLoRA-based drafting.
+Speculative decoding. Token-level speculative de-
+coding accelerates generation with draft models or
+heads [7, 9, 17, 28, 29, 33, 56] and adapts to agent batches and
+RL rollouts [19, 21, 24, 50]. DraftCore instead skips thinking
+tokens via action drafting to emit candidate actions ahead of
+time atop multi-LoRA [11, 43] and aLoRA [18], orthogonal
+to token-level speculation.
+Sandbox cloning. Serverless and VM systems clone tem-
+plates or snapshots to cut cold starts [6, 8, 15, 27, 44, 49, 52].
+DeltaBox [14] checkpoints offline CLI sessions with external
+proxies outside checkpoints, and TClone [23] clones GUI con-
+tainers via CRIU while closing external sockets at fork time.
+8 Conclusion
+We present Eidolon, which hides GUI desktop execution via
+piggyback drafting (DraftCore) and in-kernel desktop forking
+(MirrorDesk), cutting exposed desktop execution by up to
+64.3% and speeding up OSWorld steps by up to 1.44×.
+References
+[1] Reyna Abhyankar, Zijian He, Vikranth Srivatsa, Hao Zhang,
+and Yiying Zhang. InferCept: Efficient intercept support for
+augmented large language model inference. In Proceedings
+of the 41st International Conference on Machine Learning
+(ICML), volume 235, pages 81–95, 2024.
+[2] Reyna Abhyankar, Qi Qi, and Yiying Zhang. OSWorld-
+Human: Benchmarking the efficiency of computer-use agents.
+In Proceedings of Machine Learning and Systems (MLSys),
+2026.
+[3] Pranjal Aggarwal, Lawrence Keunho Jang, Sean Welleck,
+Daniel Fried, Ruslan Salakhutdinov, and Jing Yu Koh.
+cua-speedrun: Standardized benchmarking of the speed of
+computer-use agents, 2026.
+[4] Anthropic. Introducing computer use, a new Claude 3.5 Son-
+net, and Claude 3.5 Haiku. https://www.anthropic.com/ne
+ws/3-5-models-and-computer-use, October 2024. Accessed
+2026-09-12.
+[5] Rogerio Bonatti, Dan Zhao, Francesco Bonacci, Dillon Dupont,
+Sara Abdali, Yinheng Li, Yadong Lu, Justin Wagle, Kazuhito
+Koishida, Arthur Bucker, Lawrence Keunho Jang, and Zheng
+Hui. Windows Agent Arena: Evaluating multi-modal OS
+agents at scale. In Proc. ICML, volume 267 of Proceedings of
+Machine Learning Research, pages 4874–4910. PMLR, 2025.
+[6] James Cadden, Thomas Unger, Yara Awad, Han Dong, Orran
+Krieger, and Jonathan Appavoo. SEUSS: Skip redundant
+paths to make serverless fast. In Proceedings of the European
+Conference on Computer Systems (EuroSys), 2020.
+[7] Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, Ja-
+son D. Lee, Deming Chen, and Tri Dao. Medusa: Simple
+LLM inference acceleration framework with multiple decoding
+heads. In Proceedings of the 41st International Conference on
+Machine Learning (ICML), pages 5209–5235, 2024.
+[8] Xiaohu Chai, Tianyu Zhou, Keyang Hu, Jianfeng Tan, Tiwei
+Bie, Anqi Shen, Dawei Shen, Qi Xing, Shun Song, Tongkai
+Yang, Le Gao, Feng Yu, Zhengyu He, Dong Du, Yubin Xia,
+Kang Chen, and Yu Chen. Fork in the road: Reflections and
+optimizations for cold start latency in production serverless
+systems. In Proc. USENIX OSDI, 2025.
+[9] Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-
+Baptiste Lespiau, Laurent Sifre, and John Jumper. Accelerat-
+ing large language model decoding with speculative sampling,
+2023.
+[10] Hao Mark Chen, Jinnan Guo, Wayne Luk, and Hongxiang
+Fan. AOSpec: Action and observation co-speculation for
+low-latency agent serving, 2026.
+[11] Lequn Chen, Zihao Ye, Yongji Wu, Danyang Zhuo, Luis Ceze,
+and Arvind Krishnamurthy. Punica: Multi-tenant LoRA serv-
+ing. In Proceedings of Machine Learning and Systems, 2024.
+[12] DeepSeek-AI. DeepSeek-V4-Flash-Vision-Exp. https://hu
+ggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp,
+2026.
+[13] DeepSeek-AI. DeepSeek-V4.1 Flash. https://www.deepseek
+.com/en/news/deepseek-v4-1-flash/, 2026.
+[14] Yunpeng Dong, Jingkai He, Shiqi Liu, Yuze Hou, Dong Du,
+Zhonghu Xu, Si Yu, Baochuan Yang, Yubin Xia, and Haibo
+Chen. DeltaBox: Millisecond-scale sandbox checkpoint and
+rollback for stateful AI agents. In Proceedings of the ACM
+SIGOPS Annual Technical Conference (ATC), 2026.
+[15] Dong Du, Tianyi Yu, Yubin Xia, Binyu Zang, Guanglu Yan,
+Chenggang Qin, Qixuan Wu, and Haibo Chen. Catalyzer: Sub-
+millisecond startup for serverless computing with initialization-
+less booting. In Proc. ACM ASPLOS, 2020.
+[16] Sidong Feng, Mulong Xie, and Chunyang Chen. Efficiency
+matters: Speeding up automated testing with GUI rendering
+inference. In Proceedings of the 45th IEEE/ACM International
+Conference on Software Engineering (ICSE), pages 906–918,
+2023.
+[17] Fabian Gloeckle, Badr Youbi Idrissi, Baptiste Roziere, David
+Lopez-Paz, and Gabriel Synnaeve. Better & faster large lan-
+guage models via multi-token prediction. In Proceedings of the
+41st International Conference on Machine Learning (ICML),
+pages 15706–15734, 2024.
+13
+
+===== PDF PAGE 14 =====
+[18] Kristjan Greenewald, Luis Lastras, Thomas Parnell, Vraj Shah,
+Lucian Popa, Giulio Zizzo, Chulaka Gunasekara, Ambrish
+Rawat, and David Cox. Activated LoRA: Fine-tuned LLMs
+for intrinsics, 2025.
+[19] Jingkai He, Tianjian Li, Erhu Feng, Dong Du, Qian Liu, Tao
+Liu, Yubin Xia, and Haibo Chen. History doesn’t repeat itself
+but rollouts rhyme: Accelerating reinforcement learning with
+RhymeRL. In Proceedings of the ACM International Confer-
+ence on Architectural Support for Programming Languages
+and Operating Systems (ASPLOS), 2026.
+[20] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In
+International Conference on Learning Representations (ICLR),
+2022.
+[21] Qinghao Hu, Shang Yang, Junxian Guo, Xiaozhe Yao, Yujun
+Lin, Yuxian Gu, Han Cai, Chuang Gan, Ana Klimovic, and
+Song Han. Taming the long-tail: Efficient reasoning RL train-
+ing with adaptive drafter. In Proceedings of the ACM Interna-
+tional Conference on Architectural Support for Programming
+Languages and Operating Systems (ASPLOS), 2026.
+[22] Kung-Hsiang Huang, Haoyi Qiu, Yutong Dai, Caiming
+Xiong, and Chien-Sheng Wu. GUI-KV: Efficient GUI
+agents via KV cache with spatio-temporal awareness, 2025.
+arXiv:2510.00536.
+[23] Yutong Huang, Vikranth Srivatsa, Alex Asch, Hansin Tushar
+Patwa, and Yiying Zhang. TClone: Low-latency forking of
+live GUI environments for computer-use agents, 2026.
+[24] Hayate Iso, Tiyasa Mitra, Sudipta Mondal, Rasoul Shafipour,
+Venmugil Elango, Terry Kong, Yuki Huang, Seonjin Na, Izzy
+Putterman, Benjamin Chislett, Maor Ashkenazi, Joseph Gu-
+man, Gerald Shen, Tugrul Konuk, Ashwath Aithal, Ritika
+Borkar, Ran Zilberstein, and Bita Rouhani. Accelerating rl
+post-training rollouts via system-integrated speculative decod-
+ing, 2026.
+[25] Aditya K. Kamath, Ramya Prabhu, Jayashree Mohan, Simon
+Peter, Ramachandran Ramjee, and Ashish Panwar. POD-
+Attention: Unlocking full prefill-decode overlap for faster LLM
+inference. In Proceedings of the 30th ACM International Con-
+ference on Architectural Support for Programming Languages
+and Operating Systems (ASPLOS), 2025.
+[26] Jing Yu Koh, Robert Lo, Lawrence Jang, Vikram Duvvur,
+Ming Chong Lim, Po-Yu Huang, Graham Neubig, Shuyan
+Zhou, Ruslan Salakhutdinov, and Daniel Fried. VisualWe-
+bArena: Evaluating multimodal agents on realistic visually
+grounded web tasks. In Proceedings of the 62nd Annual Meet-
+ing of the Association for Computational Linguistics (ACL),
+pages 881–905, 2024.
+[27] H. Andrés Lagar-Cavilla, Joseph A. Whitney, Adin Scannell,
+Philip Patchin, Stephen M. Rumble, Eyal de Lara, Michael
+Brudno, and M. Satyanarayanan. SnowFlock: Rapid virtual
+machine cloning for cloud computing. In Proceedings of the
+European Conference on Computer Systems (EuroSys), 2009.
+[28] Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast
+inference from Transformers via speculative decoding. In
+Proceedings of the 40th International Conference on Machine
+Learning (ICML), pages 19274–19286, 2023.
+[29] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang.
+EAGLE: Speculative sampling requires rethinking feature
+uncertainty. In International Conference on Machine Learning
+(ICML), 2024. arXiv:2401.15077.
+[30] Chaofan Lin, Zhenhua Han, Chengruidong Zhang, Yuqing
+Yang, Fan Yang, Chen Chen, and Lili Qiu. Parrot: Efficient
+serving of LLM-based applications with semantic variable. In
+Proceedings of the 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI), 2024.
+[31] Yuhan Liu, Yuyang Huang, Jiayi Yao, Shaoting Feng, Zhuohan
+Gu, Kuntai Du, Hanchen Li, Yihua Cheng, Junchen Jiang, Shan
+Lu, Madan Musuvathi, and Esha Choukse. DroidSpeak: KV
+cache sharing across fine-tuned model variants. In Proceedings
+of the 23rd USENIX Symposium on Networked Systems Design
+and Implementation (NSDI), pages 319–338, 2026.
+[32] Michael Luo, Xiaoxiang Shi, Colin Cai, Tianjun Zhang, Justin
+Wong, Yichuan Wang, Chi Wang, Yanping Huang, Zhifeng
+Chen, Joseph E. Gonzalez, and Ion Stoica. Autellix: An
+efficient serving engine for LLM agents as general programs,
+2025. arXiv:2502.13965.
+[33] Xupeng Miao, Gabriele Oliaro, Zhihao Zhang, Xinhao Cheng,
+Zeyu Wang, Zhengxin Zhang, Rae Ying Yee Wong, Alan
+Zhu, Lijie Yang, Xiaoxiang Shi, Chunan Shi, Zhuoming Chen,
+Daiyaan Arfeen, Reyna Abhyankar, and Zhihao Jia. SpecInfer:
+Accelerating large language model serving with tree-based
+speculative inference and verification. In Proceedings of the
+ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems (ASPLOS),
+2024.
+[34] Moonshot AI. Kimi K3.1 Pro. https://huggingface.co/moo
+nshotai/Kimi-K3.1-Pro, 2026.
+[35] Edmund B. Nightingale, Peter M. Chen, and Jason Flinn.
+Speculative execution in a distributed file system. In Pro-
+ceedings of the 20th ACM Symposium on Operating Systems
+Principles (SOSP), 2005.
+[36] OpenAI. Computer-using agent: Introducing a universal
+interface for AI to interact with the digital world. https:
+//openai.com/index/computer-using-agent/, January 2025.
+Accessed 2026-09-13.
+[37] Steven Osman, Dinesh Subhraveti, Gong Su, and Jason Nieh.
+The design and implementation of Zap: A system for migrating
+computing environments. In Proceedings of the 5th Symposium
+on Operating Systems Design and Implementation (OSDI),
+pages 361–376, 2002.
+[38] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer,
+James Bradbury, Gregory Chanan, Trevor Killeen, Zeming Lin,
+Natalia Gimelshein, Luca Antiga, Alban Desmaison, Andreas
+Köpf, Edward Yang, Zach DeVito, Martin Raison, Alykhan
+Tejani, Sasank Chilamkurthy, Benoit Steiner, Lu Fang, Jun-
+jie Bai, and Soumith Chintala. PyTorch: An imperative style,
+high-performance deep learning library. In Advances in Neural
+Information Processing Systems (NeurIPS), 2019.
+[39] Donald E. Porter, Owen S. Hofmann, Christopher J. Ross-
+bach, Alexander Benn, and Emmett Witchel. Operating system
+transactions. In Proceedings of the ACM SIGOPS 22nd Sympo-
+sium on Operating Systems Principles (SOSP), pages 161–176,
+2009.
+14
+
+===== PDF PAGE 15 =====
+[40] Yujia Qin, Yining Ye, Junjie Fang, Haoming Wang, Shihao
+Liang, Shizuo Tian, Junda Zhang, Jiahao Li, Yunxin Li, Shijue
+Huang, Wanjun Zhong, Kuanye Li, Jiale Yang, Yu Miao, Woyu
+Lin, Longxiang Liu, Xu Jiang, Qianli Ma, Jingyu Li, Xiaojun
+Xiao, Kai Cai, Chuang Li, Yaowei Zheng, Chaolin Jin, Chen Li,
+Xiao Zhou, Minchao Wang, Haoli Chen, Zhaojian Li, Haihua
+Yang, Haifeng Liu, Feng Lin, Tao Peng, Xin Liu, and Guang
+Shi. UI-TARS: Pioneering automated GUI interaction with
+native agents, 2025.
+[41] Qwen Team. Qwen3.5-122B-A10B. https://huggingface.
+co/Qwen/Qwen3.5-122B-A10B, 2026.
+[42] Qwen Team. Qwen3.8-27B. https://huggingface.co/Qwen/
+Qwen3.8-27B, 2026.
+[43] Ying Sheng, Shiyi Cao, Dacheng Li, Coleman Hooper,
+Nicholas Lee, Shuo Yang, Christopher Chou, Banghua Zhu,
+Lianmin Zheng, Kurt Keutzer, Joseph E. Gonzalez, and Ion
+Stoica. S-LoRA: Serving thousands of concurrent LoRA
+adapters. In Proceedings of Machine Learning and Systems,
+2024.
+[44] Simon Shillaker and Peter Pietzuch. Faasm: Lightweight isola-
+tion for efficient stateful serverless computing. In Proceedings
+of the 2020 USENIX Annual Technical Conference (USENIX
+ATC), pages 419–433, 2020.
+[45] Yifan Sui, Han Zhao, Rui Ma, Zhiyuan He, Hao Wang,
+Kaiqiang Xu, Kai Chen, Jianxun Li, and Yuqing Yang. Par-
+allelizing tool execution and LLM generation for low-latency
+agent serving, 2026.
+[46] Tencent Cloud. CubeSandbox v0.3.0: Instant, concurrent,
+secure and lightweight sandbox for AI agents. https://gi
+thub.com/TencentCloud/CubeSandbox/releases/tag/v0.3.0,
+2026.
+[47] The CRIU Authors. CRIU: Checkpoint/restore in userspace.
+https://criu.org, 2012.
+[48] The gVisor Authors. gVisor: An application kernel for con-
+tainers. https://gvisor.dev, 2018.
+[49] Dmitrii Ustiugov, Plamen Petrov, Marios Kogias, Edouard
+Bugnion, and Boris Grot. Benchmarking, analysis, and opti-
+mization of serverless function snapshots. In Proceedings of
+the ACM International Conference on Architectural Support
+for Programming Languages and Operating Systems (ASP-
+LOS), 2021.
+[50] [51] Xin Wang, Ziming Miao, Yi Zhu, Hui Shen, Zhongwei Wan,
+Fan Yang, and Mi Zhang. AgentSpec: Speculative decoding
+for batch inference of LLM agents. In Proceedings of the
+2026 Conference on Empirical Methods in Natural Language
+Processing (EMNLP), pages 13384–13395, 2026.
+Xinyuan Wang, Bowen Wang, Dunjie Lu, Junlin Yang, Tian-
+bao Xie, Junli Wang, Jiaqi Deng, Xiaole Guo, Yiheng Xu,
+Chen Henry Wu, Zhennan Shen, Zhuokai Li, Ryan Li, Xi-
+aochuan Li, Junda Chen, Boyuan Zheng, Peihang Li, Fangyu
+Lei, Ruisheng Cao, Yeqiao Fu, Dongchan Shin, Martin Shin,
+Jiarui Hu, Yuyan Wang, Jixuan Chen, Yuxiao Ye, Danyang
+Zhang, Dikang Du, Hao Hu, Huarong Chen, Zaida Zhou, Hao-
+tian Yao, Ziwei Chen, Qizheng Gu, Yipu Wang, Heng Wang,
+Diyi Yang, Victor Zhong, Flood Sung, Y. Charles, Zhilin Yang,
+and Tao Yu. OpenCUA: Open foundations for computer-use
+agents, 2025.
+[52] Xingda Wei, Fangming Lu, Tianxia Wang, Jinyu Gu, Yuhan
+Yang, Rong Chen, and Haibo Chen. No provisioned con-
+currency: Fast RDMA-codesigned remote fork for serverless
+computing. In Proceedings of the 17th USENIX Symposium on
+Operating Systems Design and Implementation (OSDI), pages
+497–517, 2023.
+[53] Tianyuan Wu, Chaokun Chang, Lunxi Cao, Wei Gao, and Wei
+Wang. Crab: A semantics-aware checkpoint/restore runtime
+for agent sandboxes, 2026.
+[54] Tianbao Xie, Danyang Zhang, Jixuan Chen, Xiaochuan Li,
+Siheng Zhao, Ruisheng Cao, Toh Jing Hua, Zhoujun Cheng,
+Dongchan Shin, Fangyu Lei, Yitao Liu, Yiheng Xu, Shuyan
+Zhou, Silvio Savarese, Caiming Xiong, Victor Zhong, and Tao
+Yu. OSWorld: Benchmarking multimodal agents for open-
+ended tasks in real computer environments. In Proc. NeurIPS,
+2024.
+[55] Yechen Xu, Xinhao Kong, Tingjun Chen, and Danyang Zhuo.
+Conveyor: Efficient tool-aware LLM serving with tool partial
+execution, 2024.
+[56] Minghao Yan, Saurabh Agarwal, and Shivaram Venkataraman.
+Decoding speculative decoding. In Proceedings of the 2025
+Conference of the Nations of the Americas Chapter of the
+Association for Computational Linguistics: Human Language
+Technologies (NAACL), pages 6460–6473, 2025.
+[57] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng,
+Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang.
+CacheBlend: Fast large language model serving for RAG with
+cached knowledge fusion. In Proceedings of the European
+Conference on Computer Systems (EuroSys), 2025.
+[58] Naimeng Ye, Arnav Ahuja, Georgios Liargkovas, Yunan Lu,
+Kostis Kaffes, and Tianyi Peng. Speculative actions: A lossless
+framework for faster AI agents. In International Conference
+on Learning Representations (ICLR), 2026.
+[59] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong
+Kim, and Byung-Gon Chun. Orca: A distributed serving sys-
+tem for transformer-based generative models. In Proceedings
+of the USENIX Symposium on Operating Systems Design and
+Implementation (OSDI), 2022.
+[60] Shan Yu, Junyi Shu, Yuanjiang Ni, Kun Qian, Xue Li, Yang
+Wang, Jinyuan Zhang, Ziyi Xu, Shuo Yang, Lingjun Zhu,
+Ennan Zhai, Qingda Lu, Jiarong Xing, Youyou Lu, Xin Jin,
+Xuanzhe Liu, and Harry Xu. Pythia: Exploiting workflow
+predictability for efficient agent-native LLM serving, 2026.
+[61] Z.ai. GLM-5.3-Flash. https://huggingface.co/zai-org/GLM
+-5.3-Flash, 2026.
+[62] [63] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun,
+Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion
+Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng.
+SGLang: Efficient execution of structured language model
+programs. In Advances in Neural Information Processing
+Systems (NeurIPS), 2024. arXiv:2312.07104.
+Shuyan Zhou, Frank F. Xu, Hao Zhu, Xuhui Zhou, Robert Lo,
+Abishek Sridhar, Xianyi Cheng, Tianyue Ou, Yonatan Bisk,
+15
+
+===== PDF PAGE 16 =====
+Daniel Fried, Uri Alon, and Graham Neubig. WebArena: A
+realistic web environment for building autonomous agents. In
+International Conference on Learning Representations (ICLR),
+2024.
+16

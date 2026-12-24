@@ -1,0 +1,1741 @@
+Source: 85_SLOsServe_arxiv_v1.pdf
+Pages: 15
+
+===== PDF PAGE 1 =====
+arXiv:2504.08784v1 [cs.DC] 5 Apr 2025
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+Siyuan Chen∗
+siyuanc3@andrew.cmu.edu
+Carnegie Mellon University
+Pittsburgh, PA, USA
+Zhipeng Jia
+zhipengjia@google.com
+Google
+Seattle, WA, USA
+Samira Khan
+samirakhan@google.com
+Google
+New York, NY, USA
+Arvind Krishnamurthy
+arvindkrish@google.com
+Google
+Seattle, WA, USA
+Phillip B. Gibbons
+pgibbons@andrew.cmu.edu
+Carnegie Mellon University
+Pittsburgh, PA, USA
+Table 1. Multi-stage LLM applications with diverse SLOs.
+Abstract
+This paper introduces SLOs-Serve, a system designed for
+serving multi-stage large language model (LLM) requests
+with application- and stage-specific service level objectives
+(SLOs). The key idea behind SLOs-Serve is to customize
+the allocation of tokens to meet these SLO requirements.
+SLOs-Serve uses a multi-SLO dynamic programming-based
+algorithm to continuously optimize token allocations under
+SLO constraints by exploring the full design space of chun-
+ked prefill and (optional) speculative decoding. Leveraging
+this resource planning algorithm, SLOs-Serve effectively sup-
+ports multi-SLOs and multi-replica serving with dynamic
+request routing while being resilient to bursty arrivals. Our
+evaluation across 6 LLM application scenarios (including
+summarization, coding, chatbot, tool calling, and reasoning)
+demonstrates that SLOs-Serve improves per-GPU serving ca-
+pacity by 2.2x on average compared to prior state-of-the-art
+systems.
+1 Introduction
+Large Language Models (LLMs) are becoming increasingly
+popular. Current LLM applications, such as interactive chat-
+bot [22], coding assistant [18], document summarizer [24],
+often feature multi-stage processing: A prefill stage processes
+the input text, and a decode stage generates tokens one by one.
+More recent Reasoning LLMs [9] introduce a new thinking
+stage between prefill and decode for solving highly complex
+problems. And, when moving to agentic scenarios where
+LLMs are given access to a list of tools to solve real-world
+problems [29], a request is returned after rounds of internal
+processing stages between the LLM and the tools.
+An LLM serving system, hosted on shared cloud servers,
+delivers online responses to LLM requests under service level
+objectives (SLOs). Meeting SLOs plays a key role in ensuring
+a positive user experience. As summarized in Table 1, differ-
+ent stages in LLM serving often demand stage-specific SLOs
+for the best user experience. For example, in prefill-decode-
+based applications, document summarization demands high
+prefill throughput to digest lengthy documents, chatbot de-
+mands smooth decoding flow to match a human’s reading
+∗Part of this work was done during an internship at Google.
+1
+Application Stages SLOs
+Summarization • Long, fast prompt processing
+• Short reading-speed response
+Tight on prefill
+Loose on decode
+Coder • Normal length/speed prompt
+• Long, fast response
+Loose on prefill
+Tight on decode
+ChatBot • Normal length/speed prompt
+• Reading-speed response
+Loose on prefill
+Loose on decode
+LLM with Tools • Normal length/speed prompt
+• Fast toolCall-toolResponse loop
+• Reading-speed response
+Tight on prefill
+Tight on pref./dec.
+Loose on decode
+Reasoning LLM • Normal length/speed prompt
+• Long fast thinking
+• Reading-speed response
+Tight on prefill
+Tight on decode
+Loose on decode
+vLLM Sarathi DistServe SLOs-Serve
+Nomalized Capacity
+3.6x 3.4x
+2.8x
+2.4x 2.6x
+2.0x
+1.6x
+4
+3
+2
+1
+0
+Summarizer
+Coder
+ChatBot
+Mixed
+ToolLLM
+Reasoning
+GEOMEAN
+N/S
+N/S
+Figure 1. Serving Capacity comparison for LLM applications
+with heterogeneous SLOs, on a server with 4 A100s (experi-
+mental details in Tables 2 and 4 of §6). N/S: not supported.
+speed, and coding assistant demands lower per-token decode
+latency for code generation. What’s more, to respond to the
+user sooner, reasoning models may want to squeeze the time
+for the thinking stage, and an LLM-with-tools application
+may want to minimize the latency back and forth between
+the LLM and the tools.
+Supporting application-specific SLOs across multi-stage
+processings presents unique challenges in LLM serving due
+to complex resource sharing across requests and stages. State-
+of-the-art (SOTA) serving systems [2, 13, 14, 25, 34, 41] adopt
+
+===== PDF PAGE 2 =====
+continuous batching [37] to maximize the serving through-
+put by forming batches comprising of tokens from different
+stages and requests. Moreover, LLM serving systems use
+either co-located or disaggregated approaches to map pro-
+cessing stages to GPUs. Both approaches exhibit unique chal-
+lenges for the scheduler to meet per-stage SLOs (§2.3). Co-
+location runs all stages on the same GPUs, with schedulers
+like vLLM [14] and Sarathi-Serve [2] prioritizing different
+stages in isolation. This greedy approach causes significant
+SLO violations, especially during traffic spikes, as illustrated
+later in Fig. 3. The disaggregation approach [12, 13, 25, 28, 41],
+on the other hand, separates stages onto different devices
+with customized configurations. But the approach struggles
+when load distribution changes dynamically due to varying
+input/output lengths or shifts in application domains (as
+illustrated later in Fig. 4).
+In this paper, we propose SLOs-Serve, an LLM serving sys-
+tem designed to handle LLM applications with per-stage or
+per-request SLOs, overcoming all the above challenges. SLOs-
+Serve introduces an SLO-optimized scheduling algorithm
+tailored for LLM requests (§3). The key idea is to customize
+token allocation to meet stage- and request-specific SLO re-
+quirements. Unlike prior schedulers that greedily attain the
+SLO of a single stage, SLOs-Serve’s scheduler identifies a set
+of requests with attainable SLOs and, for that set, guarantees
+to satisfy every stage’s SLO until completion. Specifically,
+SLOs-Serve designs a multi-SLO dynamic programming-
+based algorithm (§3.2.1) to continuously optimize token allo-
+cations in batches under stage- and request-dependent SLO
+constraints by exploring the full design space of chunked
+prefill and dynamic batch-size tuning (§3.2.2). Additionally,
+we propose SLO-adaptive speculative decoding (§3.2.3), which
+customizes the speculation length in speculative decoding
+to meet stage- and request-dependent SLOs. The accuracy
+of our optimization depends on a profiling-based characteri-
+zation of the target GPU’s capabilities on LLM workloads,
+which varies across GPU families (e.g., A100s vs. H100s).
+Building on top of the scheduling algorithm, we prototype
+SLOs-Serve, a distributed LLM serving system that supports
+multi-SLOs and multi-replica serving, while being resilient to
+bursty arrivals. During temporary high request loads, SLOs-
+Serve delays requests with unattainable SLOs to secure the
+SLO attainment of the rest (§4.1), whereas existing sched-
+ulers’ greedy approaches results in a cascading effect where
+every request fails to meet its SLO. In multi-replica serving,
+our system runs a centralized scheduler that virtualizes every
+replica, and proactively routes requests with unattainable
+SLOs at a replica to another with minimal scheduling over-
+head (§4.2). In this way, SLOs-Serve implements a form of
+soft admission control, in which “admitted” requests are guar-
+anteed to meet their multi-stage SLOs and other requests are
+serviced either best effort (in single GPU settings) or routed
+to a different GPU for servicing (in multi-GPU settings).
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+In evaluation, we benchmark SLOs-Serve against state-of-
+the-art (SOTA) serving systems (vLLM, Sarathi-Serve, Dist-
+Serve) on 6 LLM application scenarios with customized SLOs.
+As displayed in Fig. 1, SLOs-Serve improves the serving ca-
+pacity (defined as the maximum request load per GPU while
+maintaining 90% SLO attainment) by a geo-mean of 2.2x
+compared to the best of Sarathi-Serve and vLLM and 2.4x
+compared to DistServe. In multi-replica serving, we observed
+that under bursty arrivals SLOs-Serve is able to serve up to
+6.2x capacity with 4-replica serving compared with 1-replica
+serving. The linear scaling underscores SLOs-Serve schedul-
+ing algorithm’s effectiveness in load balancing.
+In summary, this paper makes the following contributions:
+•We identify the challenges in multi-SLO LLM serving
+under fine-grained resource sharing and propose a multi-
+SLO dynamic programming-based scheduling algorithm to
+resolve the challenges. Our scheduler explores the full design
+space of chunked prefill, speculative decoding, and dynamic
+batch-size tuning, and leverages soft admission control.
+•We build our design into SLOs-Serve, an LLM serving
+system that supports multi-SLOs, multi-replica serving, and
+is more robust to bursty arrivals than SOTA systems.
+•Comprehensive evaluations across 6 application scenar-
+ios, including the first comparison study on modern tool-
+based and reasoning LLMs, show that SLOs-Serve is able to
+improve SOTA serving system’s capacity by 2.2x on average.
+2 Background and Motivation
+In this section, we first summarize the current trend of LLM
+applications. We then articulate scheduling challenges in-
+troduced by emerging LLM applications while identifying
+pitfalls of current SOTA LLM schedulers.
+2.1 LLM Applications and Serving
+Multi-Stage LLM Applications. Emerging LLM applica-
+tions are evolving beyond the traditional two-stage model
+(prefill and decode) toward multi-stage processing. While
+classic applications like chatbots and summarizers follow
+this basic pattern, reasoning models add a thinking stage
+for problem-solving. Agentic applications demonstrate even
+greater complexity through iterative tool interaction loops.
+This evolution necessitates more sophisticated resource man-
+agement to handle diverse execution patterns. Table 1 sum-
+marizes characteristics of five multi-stage LLM applications.
+Multi-SLOs Serving. Complex LLM processing can be
+modularized into prefill and decode phases with distinct ser-
+vice level objectives (SLOs). The prefill stage (initial prompt
+processing, reasoning, tool interaction) is measured by Time-
+To-First-Token (TTFT), which impacts user wait time. The
+decode stage (token generation) is measured by Time-Per-
+Output-Token (TPOT), affecting response delivery speed.
+Stage-dependent SLO enforcement improves user expe-
+rience. For reasoning models, prioritizing low TPOT in the
+2
+
+===== PDF PAGE 3 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+thinking stage minimizes perceived latency, while the decode
+stage can tolerate higher TPOT aligned with human reading
+speeds. Similarly, agentic applications benefit from low TTFT
+and low TPOT during tool interactions and reading-speed
+TPOT for final responses. This granular control enables tai-
+lored optimization across different stages.
+Our goal is to maximize serving capacity, the maximum
+request load each GPU can process while maintaining a
+target SLO attainment rate (e.g., 90% attainment).
+2.2 LLM Serving Optimizations
+Continuous batching [37] improves throughput by combin-
+ing processing stages from different requests. Since individ-
+ual stages often underutilize hardware, batching increases
+simultaneous request handling with minimal latency over-
+head. Batches contain tokens from various stages and re-
+quests—prefill contributes prompt-length tokens, while de-
+code adds one token at a time. Token batch size determines
+the throughput-latency tradeoff, with larger batches increas-
+ing throughput at the cost of latency, as shown in Fig. 2.
+Token Tpt. (Token/s)
+20.0K
+15.0K
+10.0K
+5.0K
+0.0K
+Latency (s)
+0.2
+0.1
+0.0K 2.0K 4.0K
+Token Batch Size
+0.0K 2.0K 4.0K
+Token Batch Size
+Figure 2. Throughput-latency trade-off for batching. Each
+data point–Green for the OPT-7B model [39] on A100, Red
+for the OPT-13B model [39] on H100–is a batch executed in
+SLOs-Serve’s scheduling with both prefill and decode tokens.
+Batch composition is diversified through:
+•Chunked prefill [2] breaks long prefill stages into smaller
+chunks, preventing decode stages from stalling. Instead of us-
+ing fixed maximum token sizes that limit throughput, batch
+sizes are dynamically adjusted based on system load (§3.2.2).
+•Speculative decoding [15] uses a smaller "draft" model
+which speculates multiple token steps. Drafted tokens are
+verified in a single batch by the main model. The verification
+step processes multiple tokens simultaneously, creating new
+batching opportunities. While not always beneficial due to
+potential errors and overhead, adapting speculation lengths
+to SLOs can surprisingly improve throughput (§3.2.3).
+2.3 Challenges
+Supporting application-specific SLOs for multi-stage process-
+ing in LLM requests presents complex challenges due to the
+3
+resource contention and diversified optimizations within con-
+tinuous batching. We re-visit existing scheduling approaches
+and understand how they fail to meet the challenges.
+Burst of 4 requests.
+SLO
+TTFT: 6 units
+TPOT: 1 units
+Prefill-
+oriented Sch.
+(E.g. vLLM)
+Token Bgt.
+1 2 3
+4
+Decode 1
+Decode 2
+time units
+TPOT violation: 2 > 1
+Decode-
+oriented Sch.
+(E.g. Sarathi)
+Token Bgt.
+4
+Decode 1
+1 2 3
+Decode 2
+Decode 3
+TTFT violation: 11 > 6
+Ours:
+Balanced
+Sch. w/
+soft
+Admission
+Control
+Token Bgt.
+Decode 1
+1 2 3
+Decode 2
+Decode 3
+Time
+4th Req has unattainable SLO, do special handling.
+Stall
+Prefill
+Prior
+Dcds.
+1-3 req’s
+Decode
+4th req’s
+Decode
+SLO Satisfied
+/ Violated
+Figure 3. Comparison between different co-located schedul-
+ing approaches.
+Co-located Scheduling. Current co-located schedulers
+(all GPUs run a mix of stage types) suffer from a fundamental
+flaw: they prioritize attaining SLOs at individual stages in
+isolation. For instance, vLLM [14] employs a prefill-oriented
+scheduling approach, which eagerly executes each request’s
+prefill stage to minimize TTFT. But this strategy often leads
+to widespread TPOT violations due to the low priority as-
+signed to decode processing. Conversely, Sarathi-serve at-
+tempts to mitigate this issue by breaking the prefill process
+into smaller chunks, but its decode-oriented scheduling prior-
+itizes filling batches with decode tokens, resulting in TTFT
+violations.
+To illustrate these shortcomings, consider the scenario
+in Fig. 3 where the system can process six tokens per time
+unit, and a burst of four requests arrives, each with six prefill
+tokens. At the time of arrival, the system has three ongo-
+ing decodes. The SLOs are set at six time units for TTFT
+and one time unit for TPOT. In a prefill-oriented scheduling
+scheme, the scheduler preempts ongoing decoding requests
+to execute incoming prefill requests, causing decoding stalls
+and subsequent TPOT violations. As the number of decoding
+requests overwhelms the system’s processing capacity, some
+requests are guaranteed to miss their TPOT SLOs. In our
+example, requests three and four fail to meet their TPOT
+requirements. In contrast, a decode-oriented scheduler prior-
+itizes filling available resources with decode tokens, leading
+to prolonged prefill stages and severe TTFT violations. E.g.,
+when the first request’s prefill completes, the scheduler al-
+locates a token budget per time unit for decoding, delaying
+the second request’s prefill. This delay propagates, causing
+
+===== PDF PAGE 4 =====
+requests three and four to miss their TTFT SLOs, with re-
+quest three’s prefill completion delayed to the 11th time slot
+(TTFT violation) and request four’s delayed even further.
+The greedy nature of these scheduling approaches moti-
+vates our design of balanced scheduling with soft admission
+control. As shown later, our scheduler allocates tokens by
+taking into account the SLOs across stages (§3) and employs
+special handling for requests whose SLOs are inherently
+unattainable (§4). In the Fig.3 example, we successfully at-
+tain the SLOs for all existing requests, as well as three out of
+the four new requests. Thus, our multi-SLO attainment rate is
+higher than the prior approaches. Note that in general, some
+form of SLO-aware request prioritization (e.g., soft admission
+control) is required to prevent cascading-lateness effects and
+to maximize attainment rates (and serving capacity).
+Disaggregated Scheduling. In disaggregated scheduling
+[25, 41], different stage types are separated onto different
+(groups of) GPUs. In this way, one can specialize for every
+stage’s SLO by adjusting the hardware configurations [41],
+and balance workloads across stages by adjusting the GPUs
+allocated to every stage.
+1 PF:1 DCD 1 PF:2 DCD 2 PF:1 DCD
+4
+2
+3.7x
+2.1x
+1.0x
+1.1x
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+3.1 Scheduling with Soft Admission Control
+To ensure multi-stage SLO attainment, SLOs-Serve’s sched-
+uler introduces a soft admission control mechanism that guar-
+antees SLO attainment for admitted requests and handles
+declined requests (say, 2%) with fallback mechanisms. Pe-
+riodically, the scheduler selects an optimal subset of new
+requests that can attain their SLOs. Then, it determines exe-
+cution plans, integrating these selected requests into future
+batched executions.
+Algorithm 1 shows the pseudocode of SLOs-Serve’s sched-
+uling with soft admission control. The scheduler is invoked
+upon the occurrence of a timeout or when the number of
+new or completed requests surpasses a predefined threshold.
+Upon invocation, the scheduler takes in states for running
+and new requests, as well as a performance model, to gener-
+ate admission decisions and future batch schedules (Line 2).
+Declined requests are (Line 5) specially handled, as elabo-
+rated later in §4. For accepted requests, the batch schedules
+ensure SLO attainment. Each batch is represented as:
+𝐵𝑎𝑡𝑐ℎ:= [(𝐼𝐷𝑖,𝑆𝑖 ∈{𝑃𝑟𝑒𝑓𝑖𝑙𝑙,𝐷𝑒𝑐𝑜𝑑𝑒},#𝑇𝑜𝑘𝑒𝑛𝑖)𝑖], (1)
+where each entry specifies the processing of #𝑇𝑜𝑘𝑒𝑛𝑖 tokens
+for request 𝐼𝐷𝑖 in state 𝑆𝑖. A batch supports chunked prefill
+by processing less than full tokens for prefill requests, as well
+as speculative decoding by verifying more than one token
+for decode requests. The computed batches are executed
+using a stateless BatchForward function (Line 9), which we
+elaborate in Algorithm 3 in the Appendix.
+0
+Chatting Coding
+Normalized Capacity
+Figure 4. Capacity in DistServe with different prefill (PF),
+decode (DCD) device ratios when serving the OPT-13B model
+with H100 GPUs. The capacity is normalized to 1 PF:1 DCD.
+However, the flexibility of disaggregated scheduling is lim-
+ited by the fact that optimal hardware configurations depend
+on the stage’s loads, which are highly dynamic in our setup.
+As illustrated in Figure 4, decode-heavy applications such
+as ChatBot require a higher allocation of decoding devices
+(1 decode: 2 prefills), whereas prefill-heavy workloads like
+Coder benefit from more prefill device allocation (2 prefills:
+1 decode). Consequently, a single static allocation strategy
+is ineffective for serving multiple applications, as well as
+attaining request-dependent SLOs.
+In fact, to achieve optimal serving capacity, the ideal prefill-
+to-decode device ratio in disaggregated scheduling can be
+expressed as:𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙
+(1−
+𝐶
+𝑇𝑃𝑂𝑇 )𝐸[𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝐿𝑒𝑛𝑔𝑡ℎ]
+=
+𝑛𝑑𝑒𝑐𝑜𝑑𝑒
+𝐸[𝑑𝑒𝑐𝑜𝑑𝑒𝐿𝑒𝑛𝑔𝑡ℎ] , which is de-
+pendent on both the SLO requirement and the stage loads.
+See Appendix A for detailed discussions.
+3 SLOs-Serve Scheduler
+In this section, we introduce SLOs-Serve’s scheduler that
+addresses the challenges discussed in §2.3.
+Algorithm 1: SLOs-Serve’s LLM Serving
+Input: 𝑅𝑒𝑞𝑠𝑛𝑒𝑤
+State: 𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔,𝑡ℎ𝑟𝑒𝑠ℎ𝑛𝑒𝑤,𝑡ℎ𝑟𝑒𝑠ℎ𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑,M:
+𝑃𝑒𝑟𝑓.𝑀𝑜𝑑𝑒𝑙
+1 Infinite Run:
+2 𝑅𝑒𝑞𝑠𝑎𝑑𝑚𝑖𝑡𝑡𝑒𝑑,𝑅𝑒𝑞𝑠𝑑𝑒𝑐𝑙𝑖𝑛𝑒𝑑,𝐵𝑎𝑡𝑐ℎ𝑒𝑠 ←Schedule(𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔,
+𝑅𝑒𝑞𝑠𝑛𝑒𝑤, 𝑡, M)
+3 𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔 ←𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔 +𝑅𝑒𝑞𝑠𝑎𝑑𝑚𝑖𝑡𝑡𝑒𝑑
+4 𝑅𝑒𝑞𝑠𝑛𝑒𝑤 ←∅
+5 foreach request in 𝑅𝑒𝑞𝑠𝑑𝑒𝑐𝑙𝑖𝑛𝑒𝑑 do
+6 Perform best effort serving (§4.1) or route to
+another replica (§4.2).
+7 #𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑 ←0
+8 for 𝑏𝑎𝑡𝑐ℎin Batches do
+9 Call BatchForward(𝑏𝑎𝑡𝑐ℎ);
+10 11 12 foreach request in 𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔 do
+if request is finished then
+𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔 ←𝑅𝑒𝑞𝑠𝑟𝑢𝑛𝑛𝑖𝑛𝑔−𝑟𝑒𝑞𝑢𝑒𝑠𝑡
+#𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑 ←#𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑+1
+13 14 if TimeOut or #𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑 > 𝑡ℎ𝑟𝑒𝑠ℎ𝑓𝑖𝑛𝑖𝑠ℎ𝑒𝑑 or
+|𝑅𝑒𝑞𝑠𝑛𝑒𝑤|> 𝑡ℎ𝑟𝑒𝑠ℎ𝑛𝑒𝑤 then
+Goto line 1.
+4
+
+===== PDF PAGE 5 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+3.1.1 Performance Modeling for Batch Execution. To
+make scheduling decisions, the scheduler relies on a per-
+formance model that accurately characterizes per-batch ex-
+ecution times. We design our model to work for different
+hardware architectures by adopting a generalized Roofline
+model [35]. Specifically, the execution time of a BatchForward
+call is modeled as:
+ˆ
+𝑇(BatchForward(𝑏𝑎𝑡𝑐ℎ))=
+𝑚𝑎𝑥𝑙 (𝑘𝑙
+1#𝑇𝑜𝑘𝑒𝑛𝑠+𝑘𝑙
+2#𝑆𝑝𝑒𝑐𝑆𝑡𝑒𝑝+𝑏𝑙)
+#𝑇𝑜𝑘𝑒𝑛𝑠 := Σ𝑖∈𝑏𝑎𝑡𝑐ℎ#𝑇𝑜𝑘𝑒𝑛𝑖
+#𝑆𝑝𝑒𝑐𝑆𝑡𝑒𝑝 := 𝑚𝑎𝑥𝑖∈𝑏𝑎𝑡𝑐ℎ,𝑆𝑖 is prefill#𝑇𝑜𝑘𝑒𝑛𝑖
+where the 𝑘𝑙
+1,𝑘𝑙
+2,𝑏𝑙s are parameters obtained by regression
+on profiled data from runs on (multi-)GPU backends. Each
+term (𝑙= 2 in practice) within the max function represents
+a source of execution time, such as 𝑘𝑙
+1#𝑇𝑜𝑘𝑒𝑛𝑠 for computa-
+tion time, constant 𝑏𝑙 for fixed memory access to the model
+weights, and 𝑘𝑙
+2#𝑆𝑝𝑒𝑐𝑆𝑡𝑒𝑝 for the speculative model’s over-
+head. The max operation identifies the bottleneck that limits
+performance, assuming sufficient parallelism. We validate
+the fidelity of the performance model against empirical mea-
+surements on A100s and H100s in Fig. 10b.
+3.2 SLOs-Serve’s scheduling algorithm
+We now present SLOs-Serve’s dynamic-programming based
+scheduling algorithm (Line 2 of Algorithm 1).
+Budget
+Acc.
+Token
+Bgt.
+Demand
+Token Bgt.
+R3 (ACC)
+Budget
+SLO Vio.
+R3 (ACC)
+Budget
+Extra Bgt.
+R3 (ACC)
+R1 (ACC)
+R1 (ACC)
+R1 (ACC)
+p1
+R2 (REJ)
+p1
+R2 (ACC)
+p1
+R2 (ACC)
+pDDL1
+Time
+pDDL1
+Time
+pDDL1
+Time
+(a) Valid Scheduling
+with admission con-
+trol.
+(b) Invalid Schedul-
+ing w/o admission
+control.
+(c) Gain from Dy-
+namic Batch Size
+Tuning.
+Figure 5. Illustration of the scheduling algorithms
+An Example. We use a toy example in Fig. 5 to provide
+the intuition. This example requires the scheduler to make
+scheduling decisions on three new requests, SLOs of which
+are represented by lines. The line for request 𝑅𝑖 starts at point
+(𝑝𝐷𝐷𝐿𝑖,𝑝𝑖), representing that 𝑝𝑖 tokens must be allocated
+to 𝑅𝑖 before the prefill deadline 𝑝𝐷𝐷𝐿𝑖, and then grows at
+rate 𝑘𝑖 tokens/s, representing token generation with speed
+𝑘𝑖. This representation encodes multi-SLOs across requests
+and stages. For example, 𝑅2 may represent a chatting request
+with smooth decoding speed, 𝑅1 as a coding request with
+higher generation speed demand, and 𝑅3 as a summarization
+request with a longer input.
+The accumulated token budget line (red) depicts the total
+available tokens, the slope of which represents the token
+throughput decided by the launched batches. In Fig. 5b, 5a,
+we assume a fixed token batch size over time, which results in
+a linear budget increase. Fig. 5c demonstrates a more efficient
+approach through dynamic batch size tuning, enabling non-
+linear budget growth with higher token throughput.
+The scheduling problem—admission control and batch
+schedule determination—is equivalent to finding a subset of
+lines whose cumulative demand always remains below the
+accumulated token budget. Violation of this condition, where
+the cumulative demand of admitted requests surpasses the
+budget, negates feasible schedules. Meeting the condition,
+on the other hand, ensures that the system can satisfy the
+decoding token requirements of all admitted requests, as
+their combined generation rate is less than the budget’s slope,
+and the available budget at each request’s prefill deadline
+exceeds the accumulated prefill demand.
+For example, admitting all three requests in Fig. 5b (in-
+dicated by ACC) results in demand exceeding the budget
+before 𝑅3’s prefill deadline, leading to a violation. However,
+admitting only 𝑅1 and 𝑅3 (Fig. 5a) keeps the cumulative de-
+mand within the budget, indicating a valid batched schedule.
+Furthermore, implementing dynamic batch size tuning al-
+lows the attainment of SLOs for all three requests because
+of the enlarged token budget (Fig. 5c).
+3.2.1 Scheduling via Dynamic Programming. To make
+admission control and batching decisions, SLOs-Serve uses
+a multi-SLO dynamic programming (DP) algorithm.
+We use the following notations. Suppose there are 𝑁 re-
+quests in total, request 𝑅𝑖 arrives at 𝑡𝑖 with prompt of length
+𝑝𝑖 and a memory requirement 𝑚𝑖. 𝑅𝑖 comprises a prefill stage
+followed by a decode stage. Every request has a deadline for
+its prefill stage 𝑝𝐷𝐷𝐿𝑖. For the decode stage, a request can en-
+force the TPOT SLO for every token from a vector of choices
+𝑇𝑃𝑂𝑇1,𝑇𝑃𝑂𝑇2,...,𝑇𝑃𝑂𝑇𝐿. We say that a request’s SLO is at-
+tained if and only if the SLO for every stage is satisfied.
+Successfully attaining 𝑅𝑖’s SLO yields value 𝑣𝑖.
+The scheduling algorithm optimizes batch schedules to
+maximize the total value gained from attaining requests’
+SLO. We solve the problem using dynamic programming
+that incrementally calculates 𝐷𝑃[𝑖,𝑚,𝑝𝑏,𝑛], defined as the
+best value a scheduler can ever get from serving the first
+𝑖 requests with earliest prefill deadlines, while generating
+𝑝𝑏prefill budget by the end of 𝑅𝑖’s prefill deadline (𝑝𝐷𝐷𝐿𝑖)
+within 𝑚memory units. The prefill budget, defined as the
+token budget remaining after satisfying the decode SLOs for
+accepted requests, is always positive and is used to attain
+the prefill SLOs for unscheduled requests, i.e., requests with
+later prefill deadlines. The state transition function is
+𝐷𝑃[𝑖,𝑚,𝑝𝑏,𝑛]
+= max
+𝑗,
+𝑝𝐷𝐷𝐿𝑗<𝑝𝐷𝐷𝐿𝑖,
+Δ𝑝𝑏≥0,𝑚≥𝑚𝑖
+𝐷𝑃[𝑗,𝑚−𝑚𝑖,𝑝𝑏+𝑝𝑖−Δ𝑛−1
+𝑖,𝑗 𝑝𝑏,𝑛−1]+𝑣𝑖.
+5
+
+===== PDF PAGE 6 =====
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+This equation enumerates over the last accepted request 𝑗,
+whose prefill deadline precedes 𝑖’s, to find the optimal prior
+state that leads to the highest value. To generate 𝑝𝑏prefill
+tokens by 𝑝𝐷𝐷𝐿𝑖, the prefill budget at 𝑝𝐷𝐷𝐿𝑗 must be at least
+𝑝𝑏+𝑝𝑖−Δ𝑛−1
+𝑖,𝑗 𝑝𝑏. Here, 𝑝𝑖 is prefill budgets consumed by 𝑅𝑖’th
+prefill stage, and Δ𝑛−1
+𝑖,𝑗 𝑝𝑏 represents the newly generated
+prefill budgets during the interval between 𝑅𝑖 and 𝑅𝑗’s prefill
+deadlines, with 𝑛−1 accepted requests. Specifically, SLOs-
+Serve solves a constrained optimization problem to calculate
+the Δ𝑛
+𝑖,𝑗𝑝𝑏:
+Δ𝑛
+𝑖,𝑗𝑝𝑏= 𝑃𝐵∗(𝑝𝐷𝐷𝐿𝑖−𝑝𝐷𝐷𝐿𝑗,𝑛),and (2)
+𝑃𝐵∗(𝑡,𝑛)= max
+partial batches ∑︁
+𝑏.prefillBudget,
+𝑏∈partial batches
+subject to attaining decode SLOs for 𝑛requests. (3)
+The equation above solves for partial batches that maximizes
+total prefill budgets while attaining decode SLOs in a time
+interval 𝑡. A partial batch specifies its total token budget,
+allocates them to decode requests and leaves the rest as prefill
+budget. The partial batch’s total token budget and decode
+token allocation can be used by the performance model in
+§3.1.1 to estimate the per-batch execution time. Using the
+performance model, a solver identifies the optimal list of
+partial batches that maximize the remaining prefill budgets
+after satisfying the decode SLOs of accepted requests. We
+later present two solvers: one for auto-regressive decoding
+based serving (Algorithm 2), and another for speculative-
+decoding based serving (§3.2.3).
+The Optimal Solution. The optimal value 𝑣∗is identified
+by (𝑖∗,𝑛∗),𝑣∗
+= arg max𝑖,𝑛𝐷𝑃[𝑖,𝑀,0,𝑛], where 𝑀 denotes
+total memory units. Here, 𝑅𝑖∗ is the last accepted request, and
+𝑛∗is the total number of accepted requests. We reconstruct
+the optimal schedule by tracking 𝑗∗[𝑖∗,𝑀,0,𝑛∗]from Eqn. 5
+for admission decisions, and 𝐵∗[𝑖∗,𝑀,0,𝑛∗]from Eqn. 3 for
+the scheduled partial batches. Since tokens in partial batches
+are only allocated to decode requests, we allocate the prefill
+budget in every batch by prioritizing requests with earlier
+prefill deadlines. It is guaranteed to have sufficient prefill
+budgets for allocation, because the DP algorithm requires the
+prefill budget to be non-negative by every prefill deadline.
+Continuous Optimization. The scheduler, previously
+discussed for a new-request-only scenario, can be extended
+to accommodate running requests through forced admis-
+sion. Forcing admission for running requests maintains SLOs-
+Serve’s invariant of guaranteeing SLOs for all admitted re-
+quests. Specifically, during enumeration in Eqn. 5, the last
+admitted request before 𝑅𝑖 is constrained to either the latest
+running request with a prior prefill deadline or any request
+within their respective deadlines. Continuous optimization,
+as shown in §6.4, minimizes the overhead imposed by run-
+ning requests.
+Auto-Reg. Dcd.
+I enjoy Hi my ,
+life
+Batch 0 Batch 1
+Batch 2 Batch 3
+SLO-adaptive
+Spec. Dcd
+I enjoy CS
+Hi my life ,
+Time
+Batch 0
+Batch 1
+I enjoy my life Req#1,
+Tight SLO
+Hi, Req#2,
+Loose SLO
+CS False
+-Speculation
+Extra Token
+Figure 6. SLO-adaptive Speculative Decoding
+Multi-Decode SLOs. For a request with multiple decode
+SLOs (e.g., a reasoning request with a tight SLO for think-
+ing and a loose SLO for response), its tightest SLO is taken
+to upper-bound the resource demand. When requests have
+different decode SLOs, the DP scheduler tracks the accepted
+requests per TPOT SLO, updating its state to include SLO-
+specific request counts: (𝑖,𝑚,𝑝𝑏,(𝑛1,𝑛2,...,𝑛𝐿)). This infor-
+mation enables the solver to generate optimal batch sched-
+ules across varying decode SLOs.
+Time Complexity. Given 𝑁 total requests, 𝑁𝑛𝑒𝑤 new re-
+quests, 𝐿 decode tiers, and 𝑀 memory units, since every
+transition enumerates at most 𝑁𝑛𝑒𝑤 previous states, the to-
+tal time complexity is bounded by 𝑂(|𝑆𝑡𝑎𝑡𝑒𝑠|×𝑁𝑛𝑒𝑤)=
+𝑂(𝑁·𝑁𝐿+1
+𝑛𝑒𝑤·𝑀·Σ𝑖𝑝𝑖). When the optimization goal is request
+throughput under SLOs, the time complexity is reduced to
+𝑂(𝑁·𝑁𝐿+1
+𝑛𝑒𝑤·𝑀)(see Appendix C). In practice, with typi-
+cal workloads of zero to ten new requests and dozens to
+hundreds of running requests, our scheduler introduces neg-
+ligible overhead (see more in §6.4).
+3.2.2 Batch Formation with Dynamic Size Tuning. We
+now describe our approach to form batches in Eqn. 3 with
+auto-regressive decoding (top row in Figure 3.2.3) that maxi-
+mizes the prefill token budgets subjecting to the decode SLO
+constraints. Since token throughput increases monotonically
+with batch sizes (Fig. 2), we form batches by selecting the
+largest possible batch size that satisfies the decoding SLOs of all
+running requests. Algorithm 2 details this process. First, the
+tightest TPOT SLO among running requests is determined
+(line 1), which sets the latency for all scheduled batches. Sub-
+sequently, tokens are allocated to decoding requests in an
+early deadline first priority queue (lines 4-14), ensuring their
+SLOs are met. Compared to Sarathi-Serve, which globally
+caps batch sizes based on the tightest TPOT SLO, this algo-
+rithm improves token throughput by dynamically adapting
+batch sizes to the current set of running requests.
+3.2.3 SLO adaptive Speculative Decoding. We extend
+the batch formation technique to incorporate speculative de-
+coding for enhanced efficiency. With speculative decoding,
+token throughput is increased by relieving the per-batch la-
+tency constraint through processing more tokens per batch.
+This is because, as illustrated in Fig. 6, auto-regressive de-
+coding constrains batch token capacity based on the tightest
+decode SLO. In contrast, speculative decoding permits the
+processing of multiple decode tokens per request within a
+6
+
+===== PDF PAGE 7 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+Algorithm 2: Batch Formation
+Input: 𝑡, 𝑅𝑒𝑞𝑠𝐷𝑒𝑐𝑜𝑑𝑖𝑛𝑔, M: Perf. Model
+Output: 𝐵𝑎𝑡𝑐ℎ𝑒𝑠
+1 𝑡0 ←min𝑟𝑒𝑞∈𝑅𝑒𝑞𝑠𝐷𝑒𝑐𝑜𝑑𝑖𝑛𝑔 𝑟𝑒𝑞.𝑇𝑃𝑂𝑇 ;
+2 for 𝑟𝑒𝑞 ∈𝑅𝑒𝑞𝑠𝐷𝑒𝑐𝑜𝑑𝑖𝑛𝑔 do
+3 𝑟𝑒𝑞.𝑠𝑐ℎ𝐷𝐷𝐿←0 ;
+4 𝑄 ←PrioQueue(𝑅𝑒𝑞𝑠𝐷𝑒𝑐𝑜𝑑𝑖𝑛𝑔,schDDL);
+5 𝑏𝑎𝑡𝑐ℎ𝑒𝑠 ←[];
+6 for 𝑖 ←0...⌊𝑡/𝑡0⌋−1 do
+7 𝑏 ←Batch(𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝐵𝑔𝑡= M.𝑡𝑖𝑚𝑒2𝑏𝑠(𝑡0));
+8 while
+𝑄.front().𝑠𝑐ℎ𝐷𝐷𝐿 ≥𝑖·𝑡0 ∧𝑏.𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝐵𝑔𝑡 > 0 do
+9 𝑟𝑒𝑞←𝑄.pop();
+10 11 12 13 14 𝑏.scheduleDecode(𝑟𝑒𝑞);
+𝑏.𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝐵𝑔𝑡 ←𝑏.𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝐵𝑔𝑡−1 ;
+𝑟𝑒𝑞.𝑠𝑐ℎ𝐷𝐷𝐿←𝑟𝑒𝑞.𝑠𝑐ℎ𝐷𝐷𝐿+𝑟𝑒𝑞.𝑇𝑃𝑂𝑇 ;
+𝑄.push(𝑟𝑒𝑞);
+𝑏𝑎𝑡𝑐ℎ𝑒𝑠.append(𝑏𝑎𝑡𝑐ℎ);
+15 return 𝑏𝑎𝑡𝑐ℎ𝑒𝑠 ;
+batch, thereby relaxing per-batch latency constraints (e.g.,
+2×𝑇𝑃𝑂𝑇 when generating two tokens per batch) and increas-
+ing token throughput. Furthermore, with multiple decode
+SLOs, token allocation can be dynamically adjusted per re-
+quest, enabling SLOs-Serve to maximize the prefill token bud-
+get within a defined time frame. A contemporary work [16]
+proposes a similar idea to customize token allocation in spec-
+ulative decoding for multi-decode SLOs. However, they are
+focusing on a decode-only setup, while SLOs-Serve targets
+multi-stage scenarios and utilizes speculative decoding to
+enable higher token throughput.
+Specifically, suppose there are 𝑛1,...,𝑛𝐿 requests in the
+decoding stage running with TPOTs 𝑇𝑃𝑂𝑇1,...,𝑇𝑃𝑂𝑇𝐿, we
+decide the batch in Eqn. 3 with the maximum prefill token
+throughput by solving the following problem (see details in
+Appendix. D):
+PrefillBgtPerBatch
+max
+𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝑇𝑝𝑡 :=
+𝑠𝑙1:𝐿
+Batch Time
+PrefillBgtPerBatch= 𝑇𝑖𝑚𝑒2𝐵𝑆(𝑇(𝑠𝑙1:𝐿),𝑠𝑙1:𝐿)−∑︁
+𝑛𝑖𝑠𝑙𝑖
+𝑖
+Batch Time= 𝑇(𝑠𝑙1:𝐿)= min
+(𝑇𝑃𝑂𝑇𝑙·𝐴𝑐𝑐(𝑠𝑙𝑙))
+𝑙∈1,2,...,𝐿
+Here, 𝑠𝑙1:𝐿are per-decode SLO speculation lengths, and 𝐴𝑐𝑐(𝑠𝑙𝑙)
+is the expected number of tokens generated for requests with
+𝑇𝑃𝑂𝑇𝑙. Then, the optimal speculation lengths and prefill bud-
+get are used to construct batches used in the DP algorithm.
+To account for the uncertainty in speculative decoding’s
+prediction, we dynamically adjust the request’s decode SLOs.
+For example, we strengthen its SLO when a request falls
+behind its SLO in the decoding stage.
+Requests Requests
+SLO Attainable? No.
+No.
+Yes.
+Requests
+Centralized
+Scheduler
+Requests
+Figure 7. SLOs-Serve’s Multi-Replica Serving.
+4 SLOs-Serve
+Building on top of the soft admission control mechanism, we
+design SLOs-Serve with two fallback mechanisms that enable
+burst resilient scheduling and SLO-driven request routing.
+4.1 Burst Resilient Scheduling
+When request bursts occur, resulting in instantaneous loads
+exceeding server capacity, SLOs-Serve introduces burst re-
+silient scheduling. This mechanism delays requests with unat-
+tainable SLOs to ensure SLO attainment for the remaining
+requests.
+In addition to standard services with defined SLOs, SLOs-
+Serve incorporates a cost-effective best-effort service tier.
+This tier utilizes any leftover resources after fulfilling SLO-
+guaranteed requests, similar to OpenAI’s batch API [23],
+which offers lower costs with a longer response time. The
+scheduler seamlessly integrates this best-effort tier by batch-
+ing requests to consume surplus token budgets and execut-
+ing them when sufficient memory is available. To prioritize
+SLO-guaranteed requests, the scheduler can preempt best-
+effort requests upon new arrivals. Preemption overhead is
+minimized by discarding only the cached states (KV Cache),
+while retaining the generated tokens. This allows preempted
+requests to resume with a single prefill step, recomputing
+the cache for the original prompt and previously generated
+tokens, rather than repeating the entire decoding process.
+SLOs-Serve then employs the best-effort service tier to
+handle bursts and requests with unattainable SLOs. After the
+admission decision by the scheduler, requests with unattain-
+able SLOs are offloaded to the best-effort tier. While this tier
+lacks SLO guarantees, it is shown later that these requests are
+efficiently handled during low or zero-load periods following
+the burst (Fig. 11), maximizing system utilization.
+4.2 Multi-replica Serving with SLO-driven Request
+Routing
+SLOs-Serve’s scheduler and performance modeling provide
+the foundation for a scalable multi-replica LLM serving sys-
+tem with high per-GPU utilization.
+7
+
+===== PDF PAGE 8 =====
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+Table 2. Experiment Scenarios.
+Scenarios Arrival Pattern Prompt Dataset Model
+ChatBot Coder Summarizer Azure-Chatting [25] Azure-Coding [25] Azure-Chatting ShareGPT [1] HumanEval [4]
+Arxiv Summary [5] Main: OPT-7B/13B/30B [39]
+Spec: OPT-125m
+Mixed ChatBot + Coder + Summarizer
+ToolLLM Azure-Coding ToolBench [10] ToolLlama-7B [29]
+Reasoning Azure-Chatting s1K [20] Deepseek-R1-Qwen-1.5B [9]
+Arr. Rate (#Req/s)
+30
+20
+10
+Arr. Rate (#Req/s)
+15
+0
+10
+5
+0
+0 200
+Time (s)
+Fig. 7 shows the architecture of SLOs-Serve’s multi-replica
+serving framework. Each replica is associated with a sched-
+uler operating within a centralized controller, which virtual-
+izes execution using the performance model. Upon arrival of
+a new request at a replica (dispatched by a load balancer), the
+scheduler determines SLO attainability. If the current replica
+cannot meet the SLO, the request is routed to the next replica
+sequentially. When the routing counts reach a pre-configured
+limit, a backup policy is invoked, deciding whether to de-
+cline the request or offload it to lower-tier resources. While
+previous works on LLM load balancing always rely on de-
+vice profiling with indirect metrics (e.g., device loads and
+memory consumption) [13, 33, 34], SLOs-Serve directly bal-
+ances the load based on SLO attainment, looking forward
+to full GPU utilization and rigorous SLO attainment. Note
+that sequential routing is one of many ways [7] to leverage
+SLOs-Serve’s admission control mechanism in multi-replica
+routing, and we leave the exploration of this to future work.
+5 Implementation
+We build SLOs-Serve as a distributed LLM serving system
+that supports multi-SLOs, multi-replica serving, while being
+resilient to request bursts. Currently, we support vLLM as
+our backend but it is easy to extend to other backends as long
+as they comply with our batched execution model. We utilize
+PagedAttention [14] for memory management and Ray [19]
+for the orchestration between the scheduler and the backend.
+The implementation of the scheduling orchestrations with
+the executor interface, serving frontend, takes 10K lines of
+Python Code, whereas the resource planning algorithm is
+highly crafted in C++ with 1.5K LoC.
+6 Evaluation
+We evaluate SLOs-Serve on a total of six scenarios (Tab. 2)
+and five datasets (Tab. 4). We consider vLLM, Sarathi-Serve,
+DistServe as our baselines as they represent SOTA for LLM
+serving. Our evaluation seeks to answer these questions:
+•What is the maximum capacity (i.e., request load) a
+single GPU can serve under specific SLO constraints with
+different serving systems, and how well does SLOs-Serve
+stay resilient with bursty arrivals (§6.1)?
+•In multi-replica serving, how does SLOs-Serve scales
+with the number of replicas (§6.2)?
+•How do SLOs-Serve’s individual optimizations in isola-
+tion contribute to its performance (§6.3)?
+0 200
+Time (s)
+(a) Coding Trace.
+(b) Chatting Trace.
+Figure 8. Traces from Azure Dataset [25] used in evaluation.
+NVLINK. For the OPT-13B (OPT-30B) model, we run with
+2-way (4-way) tensor parallelism. For the OPT series, we use
+OPT-125m as the speculative decoding model and replicate
+it on every GPU. For the OPT-7B model, we run SLOs-Serve
+with up to 4 replicas. For other models, we run SLOs-Serve
+with a single replica. We run SLOs-Serve with a best-effort
+tier across all scenarios. For memory management, we as-
+sume prior knowledge on decode lengths available to all
+baselines, which can be well-approximated from previous
+works [13, 26, 28, 34]. For the scalability evaluation, we use
+an additional Google a3-highgpu-8g with 8 NVIDIA 80GB
+H100 GPU to perform multi-replica serving for the OPT-13B
+model.
+Workloads. We used Azure LLM inference traces [25] for
+realistic request arrival patterns: Coding shows bursty ar-
+rivals, while Chatting is more stable (Fig. 8). Request lengths
+are based on Azure traces, supplemented by Arxiv Sum-
+mary [5], ToolBench [10], and s1K [20] for specific scenarios
+(Tab. 4). ChatBot and Reasoning are decode-heavy with long
+outputs, Summarizer is prefill-heavy, and Coder and Tool-
+LLM exhibit the largest input/output length variations.
+Setup. We evaluate SLOs-Serve across different models:
+OPT series [39] for standard scenarios (ChatBot, Coder, Sum-
+marizer), ToolLlama [29] for ToolLLM, and a distilled Deepseek-
+R1-Qwen model [9] for the reasoning scenario—these mod-
+els are either used in evaluation by previous work [15, 41]
+or well-suited for the application. For the end-to-end ca-
+pacity evaluation, we use the Google a2-highgpu-4g VM
+with 4 NVIDIA 40GB A100 GPUs, connected with pairwise
+SLOs. We enforce the SLO based on the specification in
+Tab. 1. Particularly, we focus on the max TTFT slowdown
+compared to zero-load setup for the prefill stages and max
+TPOT for the decode stages. Because speculative decoding
+outputs more than one token at a time, we measure the TPOT
+every 10 tokens.
+Baseline. We consider vLLM [14] (commit c38eba30),
+Sarathi-Serve [2] (enabled with vLLM), and DistServe [41]
+(commit 0a2d0c99) as our baseline as they represent the
+8
+
+===== PDF PAGE 9 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+SOTA serving frameworks. For vLLM, we additionally eval-
+uate its speculative decoding version (vLLM (Spec)). For
+Sarathi-Serve, we configure the batch size to the maximum
+size without violating the tightest decode SLO. For DistServe,
+we experimented with different prefill-decode device alloca-
+tions (1:1, 2:1, 1:2) and report the best result.
+Metric. We evaluate serving capacity (maximum GPU re-
+quest load with less than 10% SLO violations [2, 41]). For
+multi-GPU systems, we normalize the request rate by divid-
+ing the total request rate by the number of GPUs.
+Table 3. SLOs for different model configurations.
+Max TTFT Slowdown Max TPOT
+Tight SLO Loose SLO 3x 50ms
+5x 100ms
+Table 4. Datasets used for evaluation. For the reasoning task,
+we list the number of tokens for thinking/response. For the
+ToolLLM, there is 2.7 +- 1.1 prefill-decode pairs in a request.
+Prompt Tokens Output Tokens
+Mean P99 Std. Mean P99 Std.
+ChatBot Coder Reasoning Summarizer ToolLLM 763 1591 424 847 2010 617 127 421 83 1333 1946 444 690 2131 356 266 619 160
+26 232 47
+4693/803 7297/1650 1442/280
+202 1508 234
+116 363 66
+6.1 End-to-end Capacity Evaluation
+The end-to-end evaluation (Fig. 9) demonstrates that SLOs-
+Serve consistently outperforms baseline systems. Specifi-
+cally, it achieves a 1.76x capacity improvement over vLLM,
+1.94x over Sarathi, and 2.6x over DistServe. The performance
+gain is attributed to SLOs-Serve’s optimizations, including
+SLO-optimized, burst-resilient scheduling, as well as request
+routing. Even when enforcing a stringent 2% SLO violation
+constraint, which mitigates the impact of delaying requests
+with unattainable SLOs, SLOs-Serve maintains a capacity ad-
+vantage in the ChatBot scenario: 1.91x over vLLM, 2.19x over
+Sarathi, and 2.4x over DistServe. These results underscore
+SLOs-Serve’s robust support for multi-stage SLOs.
+With stable request arrival rates in both ChatBot and Sum-
+marizer scenarios (Figure 9), maximizing token throughput
+under multi-stage SLOs is the key to high serving capacity.
+Among baselines, vLLM prioritizes prefill, resulting in wide-
+spread decode SLO violations. SLOs-Serve and Sarathi multi-
+plex stages, but Sarathi’s fixed batch size limits throughput,
+particularly in the Summarizer scenario with longer input
+text and tight prefill SLOs. SLOs-Serve addresses this with
+SLO-adaptive speculative decoding and dynamic batch size
+tuning, enabling larger batches. Specifically, shown in Fig-
+ure 10a, SLOs-Serve utilizes batches exceeding 512 tokens for
+up to 25% of execution time, while Sarathi is capped at 512.
+Consequently, SLOs-Serve achieves 1.41-1.70x and 1.14-1.17x
+serving capacity than baselines across OPT-7B, 13B, and 30B
+models for ChatBot and Summarizer, respectively.
+Coder and ToolLLM scenarios feature bursty request ar-
+rivals (Figure 8a) and short outputs, highlighting SLOs-Serve’s
+burst-resilient scheduling. SLOs-Serve effectively manages
+load spikes (Figure 11) by deferring requests with unattain-
+able SLOs (red line) during surges and processing them in
+low-load periods, maintaining SLO attainment for others
+(green line). Baselines, lacking this capability, suffer from
+cumulative delays during bursts, leading to violations of all
+request SLOs. Consequently, SLOs-Serve achieves up to 2.1x
+and 1.90x serving capacity than baselines in Coder and Tool-
+LLM scenarios (Figure 9, third row and leftmost figure on
+the last row), respectively. This demonstrates robust burst
+handling, especially notable in ToolLLM where SLOs-Serve
+operates without the benefit of a speculative decoding model.
+The Mixed scenario simulates diverse application work-
+loads, testing system adaptability to varied patterns and
+SLOs. Shown in Figure 12, at 1.5 requests/second, vLLM and
+Sarathi exhibit significant p99 TTFT degradation, exceeding
+SLOs. Conversely, SLOs-Serve admission control mechanism
+maintains p99 TTFT and TPOT near specified SLOs for the
+standard services.
+Lastly, the reasoning scenario has long generation lengths
+with customized SLOs for the thinking stage and the decode
+stage. The longer per-request lifespans indicate more concur-
+rent requests in the system, magnifying the stalls caused by
+greedy schedulers. In contrast, SLOs-Serve’s SLO-optimized
+scheduling algorithm ensures multi-stage SLO attainment, as
+well as improving throughput by tuning the batch sizes to fit
+the per-request SLOs. As a result, even without a speculative
+model, SLOs-Serve supports 2.4x serving capacity compared
+to baselines (Figure 9, second on the last row).
+6.2 Scaling Evaluation
+Now, we evaluate SLOs-Serve’s multi-replica on the cluster
+with 4 A100 GPUs, serving the OPT-7B model with up to
+4 replicas. Figure 13 shows the serving capacity across five
+scenarios. Following the mechanism in Figure 7, a request
+is first routed to a replica in by a one-shot round-robin dis-
+patcher. Afterwards, depending on the admission decision
+of SLOs-Serve’s scheduler for that replica, the request either
+gets served or routed to the next replica.
+Across five cases, SLOs-Serve exhibits linear or higher
+scaling. For example, in the ChatBot scenario, SLOs-Serve
+sustains 2.18x, 3.36x, and 4.61x higher capacity with 2,3,4
+replicas when serving an OPT-7B model.
+SLOs-Serve’s super-linear scalability, while seems counter-
+intuitive, is the result of its scheduling mechanism (Algo-
+rithm 1). Although SLOs-Serve’s scheduler makes locally
+9
+
+===== PDF PAGE 10 =====
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+OPT-7B
+OPT-13B
+OPT-30B
+SLO Violation Rate (%)
+Mixed
+Coder
+Summarizer
+ChatBot
+20
+10
+0
+20
+10
+0
+20
+10
+0
+20
+10
+0
+1.7 2.5 5.9
+.88 1.2 1.6 2.2
+.70 .72 1.1
+2.6 5.8 .58 .95 1.6 1.9 .66.68 .78
+1.1 1.9 6.0 .59 .65 .85 1.2 .26 .27 .36
+1.4 2.5 3.1 Per GPU Load (Req./s)
+5.8 Per GPU Load (Req./s) .72 1.0 1.6 1.9 Per GPU Load (Req./s) .65 .69 .83
+ToolLlama-7B
+DeepSeek-R1-Qwen-1.5B
+ToolLLM
+20
+10
+0
+Reasoning
+20
+10
+0
+DistServe
+vLLM (Spec)
+vLLM
+Sarathi
+Ours
+10% vio.
+.60 .65 1.7
+Per GPU Load (Req./s)
+.22 .25 .59
+Per GPU Load (Req./s)
+Figure 9. End-to-End evaluation of SLOs-Serve.
+DistServe
+vLLM (Spec)
+Cumulative Time (s)
+100
+75
+50
+25
+0
+vLLM
+Sarathi
+Ours
+SLO
+Ours
+Sarathi
+vLLM
+Predicted Time (ms)
+103
+102
+101
+OPT-13B (H100)
+OPT-13B (2TP)
+OPT-30B (4TP)
+OPT-7B
+Tool-7B
+R1-1.5B
+Norm. p99 TTFT
+0512 2000
+Batch Size
+101 102 103
+Real Time (ms)
+5
+4
+3
+2
+1
+0
+1 2
+Per GPU Load (Req./s)
+Norm. p99 TPOT
+1.5
+1.0
+0.5
+0.0
+1 2
+Per GPU Load (Req./s)
+(a) Cumulative Execution Time
+along Batch Sizes for the OPT-7B
+with Summarization Scenario at
+3.0 request/s.
+(b) Predicted Time vs. Real Time
+for the performance model across
+LLMs, #Tensor Parallel (TP), and
+hardwares (A100 if unmarked).
+Figure 10. Analysis.
+vLLM Sarathi Ours-STD Ours-BE
+Sys. Load
+100
+0
+Figure 12. TTFT/TPOT Comparison for Mixed Scenario
+serving 13B model. Ours shows the requests belonging to
+the standard service tier.
+Figure 11. System Load (# Req. in System) across time for
+Coder under high-load (4.5 Req/s) scenario. Ours separates
+into standard services (STD) and the best effort service (BE).
+optimal admission decisions upon each invocation, it is inher-
+ently greedy to currently present requests. When scaling to
+a multi-replica configuration, while each individual replica’s
+scheduler maintains a constant request rate, the aggregate of
+all schedulers across replicas observes a linearly increasing
+number of requests. This expanded global view, facilitated
+by request routing, enables the combined scheduler network
+to make more informed, globally optimized admission deci-
+sions. Consequently, in scenarios like ToolLLM and Coder,
+where requests exhibit significant variance in input/output
+10
+0 50 100 150 200
+Time (s)
+
+===== PDF PAGE 11 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+1 replica
+2 replica
+3 replica
+4 replica
+Normalized Capacity
+7
+6
+5
+4
+3
+2
+1
+0
+6.2x
+5.4x
+4.6x 4.4x
+4.7x
+ChatBot Coder Summ. Mixed Tool
+Figure 13. Capacity Scaling in SLOs-Serve’s multi-replica
+Serving on 4 A100 GPUs with OPT-7B model.
+SLOs-Serve
+w/o Req. Routing
+w/o Spec. Dcd.
+w/o Burst-Res. Sch.
+Capacity (Req/s)
+6
+5
+4
+3
+2
+1
+0
+ChatBot Coder Summ. Mixed
+4
+2
+0
+4
+2
+0
+0 10 20 30
+#Running Reqs
+5 10
+#New Requests
+Figure 14. Ablation Study. We measure the serving capacity
+by gradually removing SLOs-Serve’s optimizations.
+Schedule Overhead (ms)
+Figure 15. Schedule Overhead.
+lengths, this multi-replica serving strategy mitigates the lim-
+itations of local greedy decisions, resulting in a 5.44x and
+6.2x increase in served load on four replicas, respectively.
+6.3 Ablation Study
+We conducted an ablation study (Figure 14) to quantify the
+individual contributions of SLOs-Serve’s optimizations. Start-
+ing from full SLOs-Serve, we remove multi-replica serving
+with request routing, SLO-adaptive speculative decoding,
+and the burst-resilient scheduling across four scenarios. For
+the baseline case, we implemented a prefill-oriented schedul-
+ing approach in SLOs-Serve for apple-to-apple comparison.
+We found that request routing, SLO-adaptive speculative
+decoding, and burst-resilient serving independently improve
+serving capacity by 1.19x, 1.66x, and 1.34x. SLO-adaptive
+decoding demonstrated its largest gains in decode-heavy
+workloads (2.01x for ChatBot and 2.02x for Summarizer) by
+enabling larger token batch sizes. Conversely, request rout-
+ing (1.92x) and burst-resilient serving (1.66x) were most effec-
+tive in the bursty, variable-length Coder scenario, where they
+balanced instance load and deferred request with unattain-
+able SLOs to secure the SLOs of the rest, respectively.
+6.4 Scheduling Overhead
+Last but not least, we assess the scheduling overhead of SLOs-
+Serve’s scheduling algorithm. As depicted in Figure 15, the
+scheduling overhead for each call to SLOs-Serve’s resource
+planning algorithm, profiled from real scheduling scenar-
+ios, consistently remains under 10 milliseconds, with the
+majority of overheads concentrated below 2 milliseconds.
+Considering that the scheduler typically plans 1-5 future
+batches, and each batch requires at least 25 milliseconds to
+complete, the overhead introduced by the scheduling algo-
+rithm is minimal. This ensures that the low-overhead request
+routing is in multi-replica serving.
+6.5 Fidelity of the performance model
+To validate our performance model, we conducted evalua-
+tions across diverse configurations (models, tensor parallel
+setups, speculative decoding, hardware architecture). Fig-
+ure 10b shows that the model consistently achieved high
+fidelity, with R-squared scores ranging from 0.82 to 0.93.
+7 Related Work
+LLM Serving System. There are a variety of recent works
+on serving Large Language Models (LLM). These works have
+diverse research focus, including optimizing attentions [14,
+27, 36], prefill/decode disaggregation [25, 41], KV cache [12,
+28, 40], heterogeneous serving [17], on-device serving [11,
+32], serverless serving [38], and serving emerging LLM model
+variations [3, 6]. A few previous works focus on similar goals
+(optimizing for SLOs) as SLOs-Serve, including Llumnix [34],
+DynamoLLM [33], ExeGPT [21] and VTC [31]. Comparing
+to these works, SLOs-Serve uses admission control paired
+with a dynamic programming alaogirithm to guarantee at-
+tainment of multi-stage SLOs.
+Admission Control. Admission control is often needed
+when the server is under high request load. By rejecting
+some incoming requests, admission control ensures SLOs of
+running requests are satisfied. In the literature, admission
+control is used in cloud services [7, 30], elastic training [8].
+Along serving frameworks like vLLM [14] may decline re-
+quests when the memory is not sufficient, SLOs-Serve ad-
+mission control directly focuses on SLO-attainment.
+11
+
+===== PDF PAGE 12 =====
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+8 Conclusion
+In this work, we built SLOs-Serve, a distributed LLM serv-
+ing system that supports multi-SLOs and multi-replica serv-
+ing, while being resilient to burst arrivals. Particularly, we
+solve the key challenge of serving under application- and
+stage-dependent SLOs in a resource-sharing environment
+by customizing token allocations in batches. SLOs-Serve
+then designs a dynamic programming-based algorithm that
+effectively detects requests with unattainable SLOs and con-
+tinuously optimizes the token compositions by exploring the
+full design space of chunked prefill and (optional) speculative
+decoding. Built on top of the scheduler, SLOs-Serve enabled
+burst handling and low overhead routing in multi-replica
+serving. In evaluation, comprehensive studies across six ap-
+plications showed on average 2.2x improvement in serv-
+ing capacity. In multi-replica serving, SLOs-Serve embodied
+super-linear scaling with bursty arrivals, underscoring the
+effectiveness of dynamic request routing.
+9 Acknowledgement
+This work is partly supported by grants from the National
+Science Foundation (NSF CNS-2211882), and by the member
+companies of the Wasm Research Center and PDL consor-
+tium. We thank Juncheng Gu for precious comments on the
+paper.
+References
+[1] [n. d.]. ShareGPT. https://sharegpt.com/. Accessed: 2024-12-07.
+[2] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun
+Kwatra, Bhargav S Gulavani, Alexey Tumanov, and Ramachandran
+Ramjee. 2024. Taming throughput-latency tradeoff in llm inference
+with sarathi-serve. arXiv preprint arXiv:2403.02310 (2024).
+[3] Shiyi Cao, Shu Liu, Tyler Griggs, Peter Schafhalter, Xiaoxuan Liu,
+Ying Sheng, Joseph E. Gonzalez, Matei Zaharia, and Ion Stoica.
+2025. MoE-Lightning: High-Throughput MoE Inference on Memory-
+constrained GPUs. In Proceedings of the 30th ACM International Con-
+ference on Architectural Support for Programming Languages and Op-
+erating Systems, Volume 1 (Rotterdam, Netherlands) (ASPLOS ’25).
+Association for Computing Machinery, New York, NY, USA, 715–730.
+doi:10.1145/3669940.3707267
+[4] Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde
+de Oliveira Pinto, Jared Kaplan, Harri Edwards, Yuri Burda, Nicholas
+Joseph, Greg Brockman, Alex Ray, Raul Puri, Gretchen Krueger,
+Michael Petrov, Heidy Khlaaf, Girish Sastry, Pamela Mishkin, Brooke
+Chan, Scott Gray, Nick Ryder, Mikhail Pavlov, Alethea Power, Lukasz
+Kaiser, Mohammad Bavarian, Clemens Winter, Philippe Tillet, Fe-
+lipe Petroski Such, Dave Cummings, Matthias Plappert, Fotios
+Chantzis, Elizabeth Barnes, Ariel Herbert-Voss, William Hebgen Guss,
+Alex Nichol, Alex Paino, Nikolas Tezak, Jie Tang, Igor Babuschkin,
+Suchir Balaji, Shantanu Jain, William Saunders, Christopher Hesse, An-
+drew N. Carr, Jan Leike, Josh Achiam, Vedant Misra, Evan Morikawa,
+Alec Radford, Matthew Knight, Miles Brundage, Mira Murati, Katie
+Mayer, Peter Welinder, Bob McGrew, Dario Amodei, Sam McCan-
+dlish, Ilya Sutskever, and Wojciech Zaremba. 2021. Evaluating Large
+Language Models Trained on Code. (2021). arXiv:2107.03374 [cs.LG]
+[5] Arman Cohan, Franck Dernoncourt, Doo Soon Kim, Trung Bui,
+Seokhwan Kim, Walter Chang, and Nazli Goharian. 2018. A discourse-
+aware attention model for abstractive summarization of long docu-
+ments. arXiv preprint arXiv:1804.05685 (2018).
+[6] Yinwei Dai, Rui Pan, Anand Iyer, Kai Li, and Ravi Netravali. 2024. Ap-
+parate: Rethinking Early Exits to Tame Latency-Throughput Tensions
+in ML Serving. In Proceedings of the ACM SIGOPS 30th Symposium
+on Operating Systems Principles (Austin, TX, USA) (SOSP ’24). As-
+sociation for Computing Machinery, New York, NY, USA, 607–623.
+doi:10.1145/3694715.3695963
+[7] Rainer Gawlick. 1995. Admission control and routing: Theory and
+practice. (1995).
+[8] Diandian Gu, Yihao Zhao, Yinmin Zhong, Yifan Xiong, Zhenhua Han,
+Peng Cheng, Fan Yang, Gang Huang, Xin Jin, and Xuanzhe Liu. 2023.
+Elasticflow: An elastic serverless training platform for distributed
+deep learning. In Proceedings of the 28th ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 2. 266–280.
+[9] Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Ruoyu Zhang,
+Runxin Xu, Qihao Zhu, Shirong Ma, Peiyi Wang, Xiao Bi, et al. 2025.
+Deepseek-r1: Incentivizing reasoning capability in llms via reinforce-
+ment learning. arXiv preprint arXiv:2501.12948 (2025).
+[10] Zhicheng Guo, Sijie Cheng, Hao Wang, Shihao Liang, Yujia Qin, Peng
+Li, Zhiyuan Liu, Maosong Sun, and Yang Liu. 2024. StableToolBench:
+Towards Stable Large-Scale Benchmarking on Tool Learning of Large
+Language Models. arXiv:2403.07714 [cs.CL]
+[11] Guseul Heo, Sangyeop Lee, Jaehong Cho, Hyunmin Choi, Sanghyeon
+Lee, Hyungkyu Ham, Gwangsun Kim, Divya Mahajan, and Jongse
+Park. 2024. NeuPIMs: NPU-PIM Heterogeneous Acceleration for
+Batched LLM Inferencing. In Proceedings of the 29th ACM Interna-
+tional Conference on Architectural Support for Programming Languages
+and Operating Systems, Volume 3 (La Jolla, CA, USA) (ASPLOS ’24).
+Association for Computing Machinery, New York, NY, USA, 722–737.
+doi:10.1145/3620666.3651380
+[12] Cunchen Hu, Heyang Huang, Junhao Hu, Jiang Xu, Xusheng Chen,
+Tao Xie, Chenxi Wang, Sa Wang, Yungang Bao, Ninghui Sun, et al.
+2024. Memserve: Context caching for disaggregated llm serving with
+elastic memory pool. arXiv preprint arXiv:2406.17565 (2024).
+[13] Cunchen Hu, Heyang Huang, Liangliang Xu, Xusheng Chen, Jiang Xu,
+Shuang Chen, Hao Feng, Chenxi Wang, Sa Wang, Yungang Bao, et al.
+2024. Inference without interference: Disaggregate llm inference for
+mixed downstream workloads. arXiv preprint arXiv:2401.11181 (2024).
+[14] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin
+Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica.
+2023. Efficient memory management for large language model serv-
+ing with pagedattention. In Proceedings of the 29th Symposium on
+Operating Systems Principles. 611–626.
+[15] Yaniv Leviathan, Matan Kalman, and Yossi Matias. 2023. Fast in-
+ference from transformers via speculative decoding. In International
+Conference on Machine Learning. PMLR, 19274–19286.
+[16] Zikun Li, Zhuofu Chen, Remi Delacourt, Gabriele Oliaro, Zeyu Wang,
+Qinghan Chen, Shuhuai Lin, April Yang, Zhihao Zhang, Zhuoming
+Chen, et al. 2025. AdaServe: SLO-Customized LLM Serving with
+Fine-Grained Speculative Decoding. arXiv preprint arXiv:2501.12162
+(2025).
+[17] Yixuan Mei, Yonghao Zhuang, Xupeng Miao, Juncheng Yang, Zhihao
+Jia, and Rashmi Vinayak. 2025. Helix: Serving Large Language Models
+over Heterogeneous GPUs and Network via Max-Flow (ASPLOS ’25).
+Association for Computing Machinery, New York, NY, USA, 586–602.
+doi:10.1145/3669940.3707215
+[18] Microsoft. 2023. GitHub Copilot: AI-powered Code Assistant. https:
+//github.com/features/copilot Accessed: 2025-03-03.
+[19] Philipp Moritz, Robert Nishihara, Stephanie Wang, Alexey Tumanov,
+Richard Liaw, Eric Liang, Melih Elibol, Zongheng Yang, William Paul,
+12
+
+===== PDF PAGE 13 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+Michael I Jordan, et al. 2018. Ray: A distributed framework for emerg-
+ing {AI}applications. In 13th USENIX symposium on operating systems
+design and implementation (OSDI 18). 561–577.
+[20] Niklas Muennighoff, Zitong Yang, Weijia Shi, Xiang Lisa Li, Li Fei-
+Fei, Hannaneh Hajishirzi, Luke Zettlemoyer, Percy Liang, Emmanuel
+Candès, and Tatsunori Hashimoto. 2025. s1: Simple test-time scaling.
+arXiv preprint arXiv:2501.19393 (2025).
+[21] Hyungjun Oh, Kihong Kim, Jaemin Kim, Sungkyun Kim, Junyeol Lee,
+Du-seong Chang, and Jiwon Seo. 2024. ExeGPT: Constraint-Aware
+Resource Scheduling for LLM Inference. In Proceedings of the 29th
+ACM International Conference on Architectural Support for Program-
+ming Languages and Operating Systems, Volume 2 (La Jolla, CA, USA)
+(ASPLOS ’24). Association for Computing Machinery, New York, NY,
+USA, 369–384. doi:10.1145/3620665.3640383
+[22] OpenAI. 2023. ChatGPT: Large Language Model Chatbot. https:
+//openai.com Accessed: 2025-03-03.
+[23] OpenAI. 2024. Batch Processing Overview. https://platform.openai.
+com/docs/guides/batch/overview?lang=curl Accessed: 2024-12-22.
+[24] OpenAI. 2024. Summarizing Long document. https://cookbook.openai.
+com/examples/summarizing_long_documents Accessed: 2025-03-03.
+[25] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo
+Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient
+generative llm inference using phase splitting. In 2024 ACM/IEEE
+51st Annual International Symposium on Computer Architecture (ISCA).
+IEEE, 118–132.
+[26] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ram-
+jee, and Ashish Panwar. 2024. vattention: Dynamic memory man-
+agement for serving llms without pagedattention. arXiv preprint
+arXiv:2405.04437 (2024).
+[27] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee,
+and Ashish Panwar. 2025. vAttention: Dynamic Memory Manage-
+ment for Serving LLMs without PagedAttention. In Proceedings of
+the 30th ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 1 (Rotterdam,
+Netherlands) (ASPLOS ’25). Association for Computing Machinery,
+New York, NY, USA, 1133–1150. doi:10.1145/3669940.3707256
+[28] Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei
+Wu, Weimin Zheng, and Xinran Xu. 2024. Mooncake: A kvcache-
+centric disaggregated architecture for llm serving. arXiv preprint
+arXiv:2407.00079 (2024).
+[29] Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan Yan, Yaxi Lu,
+Yankai Lin, Xin Cong, Xiangru Tang, Bill Qian, et al. 2023. Toolllm:
+Facilitating large language models to master 16000+ real-world apis.
+arXiv preprint arXiv:2307.16789 (2023).
+[30] Sultan Mahmud Sajal, Luke Marshall, Beibin Li, Shandan Zhou, Ab-
+hisek Pan, Konstantina Mellou, Deepak Narayanan, Timothy Zhu,
+David Dion, Thomas Moscibroda, et al. 2023. Kerveros: Efficient and
+Scalable Cloud Admission Control. In 17th USENIX Symposium on
+Operating Systems Design and Implementation (OSDI 23). 227–245.
+[31] Ying Sheng, Shiyi Cao, Dacheng Li, Banghua Zhu, Zhuohan Li,
+Danyang Zhuo, Joseph E Gonzalez, and Ion Stoica. 2024. Fairness in
+serving large language models. In 18th USENIX Symposium on Operat-
+ing Systems Design and Implementation (OSDI 24). 965–988.
+[32] Yixin Song, Zeyu Mi, Haotong Xie, and Haibo Chen. 2024. PowerInfer:
+Fast Large Language Model Serving with a Consumer-grade GPU. In
+Proceedings of the ACM SIGOPS 30th Symposium on Operating Systems
+Principles (Austin, TX, USA) (SOSP ’24). Association for Computing Ma-
+chinery, New York, NY, USA, 590–606. doi:10.1145/3694715.3695964
+[33] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep Torrellas, and Esha
+Choukse. 2024. Dynamollm: Designing llm inference clusters for
+performance and energy efficiency. arXiv preprint arXiv:2408.00741
+(2024).
+[34] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang,
+Yong Li, and Wei Lin. 2024. Llumnix: Dynamic scheduling for large
+language model serving. In 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI 24). 173–191.
+[35] Samuel Williams, Andrew Waterman, and David Patterson. 2009.
+Roofline: an insightful visual performance model for multicore ar-
+chitectures. Commun. ACM 52, 4 (2009), 65–76.
+[36] Bingyang Wu, Shengyu Liu, Yinmin Zhong, Peng Sun, Xuanzhe Liu,
+and Xin Jin. 2024. LoongServe: Efficiently Serving Long-Context Large
+Language Models with Elastic Sequence Parallelism. In Proceedings
+of the ACM SIGOPS 30th Symposium on Operating Systems Principles
+(Austin, TX, USA) (SOSP ’24). Association for Computing Machinery,
+New York, NY, USA, 640–654. doi:10.1145/3694715.3695948
+[37] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and
+Byung-Gon Chun. 2022. Orca: A distributed serving system for
+{Transformer-Based}generative models. In 16th USENIX Symposium
+on Operating Systems Design and Implementation (OSDI 22). 521–538.
+[38] Shaoxun Zeng, Minhui Xie, Shiwei Gao, Youmin Chen, and Youyou
+Lu. 2025. Medusa: Accelerating Serverless LLM Inference with Mate-
+rialization (ASPLOS ’25). Association for Computing Machinery, New
+York, NY, USA, 653–668. doi:10.1145/3669940.3707285
+[39] Susan Zhang, Stephen Roller, Naman Goyal, Mikel Artetxe, Moya
+Chen, Shuohui Chen, Christopher Dewan, Mona Diab, Xian Li, Xi Vic-
+toria Lin, Todor Mihaylov, Myle Ott, Sam Shleifer, Kurt Shuster, Daniel
+Simig, Punit Singh Koura, Anjali Sridhar, Tianlu Wang, and Luke
+Zettlemoyer. 2022. OPT: Open Pre-trained Transformer Language
+Models. arXiv:2205.01068 [cs.CL]
+[40] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Livia Sun,
+Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica,
+Joseph E Gonzalez, et al. 2024. Sglang: Efficient execution of structured
+language model programs. Advances in Neural Information Processing
+Systems 37 (2024), 62557–62583.
+[41] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-
+anzhe Liu, Xin Jin, and Hao Zhang. 2024. Distserve: Disaggregating
+prefill and decoding for goodput-optimized large language model
+serving. arXiv preprint arXiv:2401.09670 (2024).
+13
+
+===== PDF PAGE 14 =====
+Siyuan Chen, Zhipeng Jia, Samira Khan, Arvind Krishnamurthy, and Phillip B. Gibbons
+Table 5. Common Statistics in a LLM serving framework.
+The request rate data is obtained from [2, 41].
+A Detailed Analysis into the disaggregated
+Scheduling.
+In disaggreagated scheduling [25, 41], different stages are sep-
+arated onto different (group of) devices. In this way, one can
+specialize for every stage’s SLO by adjusting the hardware
+configurations [41], and balance workloads across stages by
+customizing adjusting the devices allocated to every stages.
+The flexibility of disaggregated scheduling is hindered by
+the fact that the optimal hardware configuration depends on
+the load across stages, making it a hard fit for our setup where
+every stage has dynamic load characteristics. Shown in Fig. 4,
+decode-heavy workloads like coding requires more decoding
+device allocation (1:2), whereas prefill-heavy workloads like
+chatting requires more prefill device allocation (2:1). As a
+result, not a single device allocation strategy works across
+different requests, resulting in poor performance when the
+requests have mixed load-patterns.
+For the simplicity of analysis, we assumes an ideal setting
+where the prefill devices is operating under the maximum
+throughput and the system scales perfectly with the number
+of devices. Suppose the maximum goodput is 𝑔, then for the
+prefill, the token budgets generated by all prefill devices per
+time unit must match the new tokens need to be processed
+𝑔×𝐸𝑟[𝐼𝑛𝑝𝑢𝑡𝐿𝑒𝑛𝑔𝑡ℎ𝑟]≤𝑀𝑎𝑥𝑇𝑜𝑘𝑒𝑛𝑇𝑝𝑡×𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙
+, where 𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙 denotes the number of prefill devices.
+For decode, every request in the system contributes to one
+token budget in the next batch. Therefore, the time to execute
+this batch should below the TPOT requirement. Particularly,
+𝐵𝑎𝑡𝑐ℎ𝑇𝑖𝑚𝑒(#𝑅𝑒𝑞𝐼𝑛𝑆𝑦𝑠𝑡𝑒𝑚)≤𝑇𝑃𝑂𝑇
+#𝑅𝑒𝑞𝐼𝑛𝑆𝑦𝑠𝑡𝑒𝑚×𝑛𝑑𝑒𝑐𝑜𝑑𝑒 = 𝑔×𝐸𝑟[𝑇𝑃𝑂𝑇 ×𝑂𝑢𝑡𝑝𝑢𝑡𝐿𝑒𝑛𝑔𝑡ℎ𝑟]
+By approximating the 𝐵𝑎𝑡𝑐ℎ𝑇𝑖𝑚𝑒 function using
+𝑛
+𝐵𝑎𝑡𝑐ℎ𝑇𝑖𝑚𝑒(𝑛)=
+𝑀𝑎𝑥𝑇𝑜𝑘𝑒𝑛𝑇𝑝𝑡 +𝑂𝑣𝑒𝑟ℎ𝑒𝑎𝑑
+We have
+𝑂𝑣𝑒𝑟ℎ𝑒𝑎𝑑
+𝑔 ≤(1−
+𝑇𝑃𝑂𝑇 )𝑀𝑎𝑥𝑇𝑜𝑘𝑒𝑛𝑇𝑝𝑡×𝑛𝑑𝑒𝑐𝑜𝑑𝑒
+𝐸𝑟[𝑂𝑢𝑡𝑝𝑢𝑡𝐿𝑒𝑛𝑔𝑡ℎ𝑟]
+Hence, 𝑔is bounded by
+𝑚𝑖𝑛(𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙
+𝐸𝑟[𝐼𝑟],(𝑇𝑃𝑂𝑇−𝑂𝑣𝑒𝑟ℎ𝑒𝑎𝑑
+𝑇𝑃𝑂𝑇 )𝑛𝑑𝑒𝑐𝑜𝑑𝑒
+𝐸𝑟[𝑂𝑟])
+𝑔 ≤𝑀𝑎𝑥𝑇𝑜𝑘𝑒𝑛𝑇𝑝𝑡×
+𝑛𝑑𝑒𝑐𝑜𝑑𝑒 +𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙
+By optimizing the device allocation 𝑛𝑝𝑟𝑒𝑓𝑖𝑙𝑙 and 𝑛𝑑𝑒𝑐𝑜𝑑𝑒, we
+have
+∗
+𝑀𝑎𝑥𝑇𝑜𝑘𝑒𝑛𝑇𝑝𝑡
+𝑔
+=
+𝑇𝑃𝑂𝑇
+𝑇𝑃𝑂𝑇−𝑂𝑣𝑒𝑟ℎ𝑒𝑎𝑑𝐸𝑟[𝑂𝑟]+𝐸𝑟[𝐼𝑟] (4)
+Under the condition
+Note that the balanced ratio (Eqn. 2.3) between the prefill
+devices and the decoding devices are influenced by two fac-
+tors (i) the SLO requirement, and (ii) input/output lengths of
+requests. Consequently, service providers must reconfigure
+their systems to adapt to evolving service requirements.
+Request Rate Lifespan Prefill Lifespan Decode Lifespan
+0.5-10 Req/s 0.7-10s 0.1-1s 0.5-8s
+The dependency on SLO and token length patterns high-
+lights the foundamental difficulty of disaggregated schedul-
+ing to support multi-tier services. Specifically, when requests
+exhibit drastically different input length/output length pat-
+terns as well as SLOs, no fixed configuration can achieve
+balanced device allocation, leading to inefficient device uti-
+lization.
+B More on LLM Serving
+Unlike traditional applications such as web search and on-
+line data mining, where strict run-time budgets constrain
+request scheduling, LLM serving involves longer request
+lifespans and coarser request arrivals. This allows for more
+advanced and comprehensive scheduling algorithms. For in-
+stance, statistics from common serving frameworks (Tab. 5)
+indicate that a scheduler invoked every second typically han-
+dles around 0.35 to 100 requests per second, providing ample
+opportunity for well-optimized scheduling decisions.
+C Time Complexity Analysis
+When optimizing for request throughput, i.e. the number
+of request accepted, the DP state in Eqn. 5 directly encodes
+the objective function. Under this setup, we can refactor
+the DP to a 𝑝𝑑[𝑖,𝑚,𝑛]that calculates the maximal prefill
+token budgets available by request 𝑖’s prefill deadline under
+𝑚memory units while accepting 𝑛requests.
+𝑝𝑏[𝑖,𝑚,𝑛]
+= max
+𝑗,
+𝑝𝐷𝐷𝐿𝑗<𝑝𝐷𝐷𝐿𝑖,
+Δ𝑝𝑏≥0,𝑚≥𝑚𝑖
+Therefore, the time complexity is reduced to 𝑂(𝑁×𝑀×𝑁𝐿
+𝑛𝑒𝑤)
+D SLO-adaptive Speculative Decoding
+We now explain how to solve the following problem:
+PrefillBgtPerBatch
+max
+𝑝𝑟𝑒𝑓𝑖𝑙𝑙𝑇𝑝𝑡 :=
+𝑠𝑙1:𝐿
+Batch Time
+PrefillBgtPerBatch= 𝑇𝑖𝑚𝑒2𝐵𝑆(𝑇(𝑠𝑙1:𝐿),𝑠𝑙1:𝐿)−∑︁
+𝑛𝑖𝑠𝑙𝑖
+𝑖
+Batch Time= 𝑇(𝑠𝑙1:𝐿)= min
+(𝑇𝑃𝑂𝑇𝑙·𝐴𝑐𝑐(𝑠𝑙𝑙))
+𝑙∈1,2,...,𝐿
+First, suppose the speculation accuracy is 𝛼, 𝐴𝑐𝑐(𝑠𝑙𝑙)=
+1−𝛼𝑙
+1−𝛼 . Suppose 𝑙∗
+= 𝑎𝑟𝑔min𝑙∈1,2,...,𝐿(𝑇𝑃𝑂𝑇𝑙·𝐴𝑐𝑐(𝑠𝑙𝑙)), it is
+easy to other 𝑙′s satisfy 𝑠𝑙𝑙′ = 𝑎𝑟𝑔min𝑇𝑃𝑂𝑇𝑙′ ·𝐴𝑐𝑐(𝑠𝑙𝑙′)>
+𝑇𝑃𝑂𝑇𝑙·𝐴𝑐𝑐(𝑠𝑙𝑙), which has a close-formed solution. There-
+fore, we just need to enumerate𝑙that minimizes min𝑙∈1,2,...,𝐿(𝑇𝑃𝑂𝑇𝑙·
+14
+{𝑝𝑏[𝑗,𝑚−𝑚𝑖,𝑛−1]−𝑝𝑖 +Δ𝑝𝑏}. (5)
+
+===== PDF PAGE 15 =====
+SLOs-Serve: Optimized Serving of Multi-SLO LLMs
+Algorithm 3: BatchForward At Time Step t
+Input: 𝑟1...𝑚 : prefill requests, 𝑅1...𝑛 : decode request,
+𝑝𝑡
+1..𝑚
+: prefill token per request,
+𝑠𝑡
+1..𝑛
+: decode token per request
+State: 𝐶𝑟𝑒𝑞𝑢𝑒𝑠𝑡,𝑚𝑜𝑑𝑒𝑙
+:
+𝑏:𝑒
+KV Caches for 𝑟𝑒𝑞𝑢𝑒𝑠𝑡on𝑚𝑜𝑑𝑒𝑙for tokens from 𝑏to 𝑒.,
+𝑥𝑟𝑒𝑞𝑢𝑒𝑠𝑡,𝑚𝑜𝑑𝑒𝑙
+:
+𝑏:𝑒
+input tokens for 𝑟𝑒𝑞𝑢𝑒𝑠𝑡on𝑚𝑜𝑑𝑒𝑙for tokens from 𝑏to 𝑒.
+𝑦𝑟𝑒𝑞𝑢𝑒𝑠𝑡,𝑚𝑜𝑑𝑒𝑙
+:
+𝑏:𝑒
+predicted tokens for 𝑟𝑒𝑞𝑢𝑒𝑠𝑡on𝑚𝑜𝑑𝑒𝑙for tokens from 𝑏to 𝑒.
+Output: Results of the batch forward process for
+drafter and base models
+1 Perform prefill on the drafter model;
+2 [𝑦𝑅,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+]𝑅,[𝐶𝑅,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+]𝑅 ←
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+𝑅
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+𝑅
+𝐵𝑎𝑡𝑐ℎ𝐹𝑊𝐷𝑑𝑟𝑎𝑓𝑡𝑒𝑟([𝑥𝑅,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+]𝑅,[𝐶𝑅,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+1:𝑚𝑅 ]𝑅);
+𝑅
+3 Perform iterative decoding on the drafter model to
+calculate speculations;
+4 for 𝑘= 1 to max𝑟(𝑠𝑡
+𝑟)do
+5 [𝑦𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+𝑛𝑟+𝑘 ]𝑟,[𝐶𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+𝑛𝑟+𝑘 ]𝑟 ←
+𝐵𝑎𝑡𝑐ℎ𝐹𝑊𝐷𝑑𝑟𝑎𝑓𝑡𝑒𝑟([𝑥𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+1:𝑛𝑟+𝑘 ]𝑟,[𝐶𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+1:𝑛𝑟+𝑘 ]𝑟)
+6 Perform batched prefill and verification on the base
+model;
+7 [𝑦𝑟,𝑏𝑎𝑠𝑒
+𝑛𝑟+1:𝑛𝑟+𝑠𝑡
+]𝑟 +[𝑦𝑅,𝑏𝑎𝑠𝑒
+]𝑅,[𝐶𝑟,𝑏𝑎𝑠𝑒
+]𝑟 +
+𝑟
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+𝑅
+𝑛𝑟+1:𝑛𝑟+𝑠𝑡
+𝑟
+[𝐶𝑅,𝑏𝑎𝑠𝑒
+]𝑅 ←𝐵𝑎𝑡𝑐ℎ𝐹𝑊𝐷𝑏𝑎𝑠𝑒([𝑥𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+]𝑟 +
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+𝑅
+𝑛𝑟+1:𝑛𝑟+𝑠𝑡
+𝑟
+[𝑥𝑅,𝑏𝑎𝑠𝑒
+]𝑅,[𝐶𝑟,𝑏𝑎𝑠𝑒
+𝑚𝑅:𝑚𝑅+𝑝𝑡
+1:𝑛𝑟 ]𝑟 +[𝐶𝑅,𝑏𝑎𝑠𝑒
+1:𝑚𝑅 ]𝑅);
+𝑅
+8 Verify the correctness of the speculation;
+9 [𝑦𝑟,𝑏𝑎𝑠𝑒
+𝑛𝑟+1:𝑛𝑟+𝑎𝑟
+]𝑟 ←
+𝑡
+BatchVerify([𝑦𝑟,𝑑𝑟𝑎𝑓𝑡𝑒𝑟
+𝑛𝑟+1:𝑛𝑟+𝑠𝑟
+]𝑟,[𝑦𝑟,𝑏𝑎𝑠𝑒
+𝑡
+𝑛𝑟+1:𝑛𝑟+𝑠𝑟
+]𝑟);
+𝑡
+𝐴𝑐𝑐(𝑠𝑙𝑙))and find one that generates largest prefill through-
+put. This takes constant times in practice, given the maxi-
+mum speculation decode lengths is belowe 10 and there is
+2-3 different decode SLOs.
+15

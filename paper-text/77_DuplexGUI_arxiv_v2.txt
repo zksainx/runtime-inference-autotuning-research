@@ -1,0 +1,2333 @@
+Source: 77_DuplexGUI_arxiv_v2.pdf
+Pages: 26
+
+===== PDF PAGE 1 =====
+arXiv:2612.26760v2 [cs.AI] 22 Dec 2026
+DuplexGUI: Benchmarking Full-Duplex Interaction for GUI Agents
+Haowen Hu1, Liuxin Zhang2, Hui Li2, Pengzhou Cheng3,†, Zhuosheng Zhang1,†
+1Shanghai Jiao Tong University 2Lenovo Group Limited 3Shanghai University † Corresponding authors
+Abstract
+Despite advances in visual grounding and multi-step task
+execution, GUI agents are commonly evaluated under pre-
+specified task requirements that remain fixed throughout ex-
+ecution. In practice, user intent and interface states con-
+tinue to evolve during execution, requiring bidirectional in-
+teraction in which new user feedback guides subsequent ac-
+tions and GUI observations inform clarification or inter-
+vention. We introduce DuplexGUI, a benchmark for full-
+duplex GUI interaction, where bidirectional communica-
+tion proceeds concurrently with task execution. DuplexGUI
+evaluates responsiveness, proactivity, and task coordination
+across web, mobile, and desktop environments through five
+tasks. It comprises 2,831 fixed interaction instances, sup-
+plemented by model-specific coordination episodes. The
+benchmark separates interaction decisions from execution
+outcomes, assesses the need for intervention in paired con-
+texts, and checks whether agents preserve task requirements
+and progress when adapting or switching tasks. We evalu-
+ate eight systems spanning framework-based, collaborative,
+and native-duplex configurations. Results reveal a substan-
+tial gap between understanding user input and acting on
+it. Among updates correctly understood by collaborative
+frontends, only 18.18–34.48% are successfully executed.
+Paired evaluations expose both missed interventions and re-
+dundant questions, while coordination episodes reveal fail-
+ures to follow priorities and complete resumed work. These
+findings highlight the need to evaluate how communication
+shapes ongoing execution and identify state-grounded inter-
+vention, effective task redirection, and context retention as
+key challenges for full-duplex GUI agents.
+1. Introduction
+GUI agents have advanced in visual grounding and multi-
+step task execution [25, 44], but their evaluation commonly
+assumes that task requirements remain fixed throughout ex-
+ecution. In practice, user intent and interface states continue
+to evolve during execution. Users may refine a requirement
+after inspecting an intermediate result, request a correction,
+or temporarily prioritize another task. The interface may
+also reveal missing information or conflicts requiring clari-
+fication or intervention. These changes affect what the agent
+should do next. Simply waiting until task completion to ad-
+dress them can cause errors or unnecessary rework. There-
+fore, effective GUI assistance requires bidirectional com-
+munication while the agent works.
+These requirements motivate full-duplex GUI interac-
+tion, in which bidirectional communication proceeds con-
+currently with GUI task execution, as illustrated in Fig. 1.
+Users can provide additional input during task execution.
+Agents can respond, seek clarification, or intervene based
+on GUI observations. Earlier actions have changed the
+workspace, so new instructions must account for partially
+completed work. A revised request must adjust the relevant
+actions while preserving requirements that remain valid. A
+risk intervention must constrain the pending operation. A
+priority change must alter execution order without losing
+the context needed to resume unfinished work. The central
+question is whether an agent can keep ongoing execution
+aligned with user intent throughout these interactions.
+Existing benchmarks evaluate complementary aspects of
+this problem. GUI benchmarks provide executable tasks
+and environment-based evaluation [27, 42, 51]. Interactive
+benchmarks further address changing requirements, clari-
+fication, and human–agent collaboration [16, 29, 34, 52].
+Full-duplex evaluations examine continuous communica-
+tion, turn-taking, and tool use [18–20, 28]. Evaluating in-
+teraction reliability during GUI execution requires examin-
+ing how agents’ understanding and communication guide
+subsequent actions. For example, an agent may acknowl-
+edge a revised requirement yet continue pursuing the origi-
+nal goal. It may ask an appropriate question when informa-
+tion is missing but repeat it when the information is already
+available. It may complete both tasks but fail to follow the
+requested order. Evaluation should therefore assess inter-
+action decisions, their consistency with actions, and their
+effects on task state.
+We introduce DuplexGUI to systematically examine
+these connections. The benchmark evaluates responsive-
+ness to incoming user input, proactivity in identifying when
+communication is necessary, and task coordination under
+changing priorities. These capabilities are assessed through
+five tasks covering interaction control, task adaptation, risk
+response, necessary clarification, and task coordination.
+DuplexGUI comprises 2,831 fixed interaction instances
+1
+
+===== PDF PAGE 2 =====
+Task-centric GUI
+Format cells.
+Full-duplex GUI interaction Time
+Format Date and Spent. Only Spent, please. Two decimals.
+Platforms
+Web
+User
+GUI execution
+Task dispatch Interruption I’ll format both columns… Proactive question
+How many decimal places?
+WebArena
+Mobile
+Agent
+Cut off
+Missing precision
+AndroidWorld
+Desktop
+Formatted.
+Existing sheet Only Spent Choose precision Result
+GUI feedback
+OSWorld
+Figure 1. From task-centric GUI execution to full-duplex interaction. A user interrupts spreadsheet formatting to restrict edits to Spent; the
+agent then asks for the missing precision before continuing. Dialogue and waveforms are illustrative, with screenshots from the same task.
+built from task contexts and execution states in WebArena-
+Verified, AndroidWorld, and OSWorld-Verified [11, 27,
+42], together with model-specific coordination episodes.
+For task adaptation, we assess whether agents satisfy up-
+dated requirements while preserving constraints that remain
+valid. For proactivity, matched intervention and control
+contexts test whether decisions reflect relevant GUI evi-
+dence. For coordination, we pair each model’s indepen-
+dently completed tasks to test whether it follows a new pri-
+ority before resuming and completing the interrupted task.
+We evaluate eight systems spanning framework-based,
+collaborative, and native-duplex configurations. The results
+reveal gaps between communication and execution. Even
+when collaborative frontends correctly understand a task
+update, execution success rates reach only 18.18–34.48%.
+Paired proactivity tests show that agents can miss necessary
+interventions or ask redundant questions when the required
+information is already available. Coordination tests further
+distinguish completing tasks from following the requested
+order, and returning to a workspace from successfully com-
+pleting its unfinished work. Together, these findings show
+that reliable full-duplex GUI assistance requires interaction
+decisions to remain grounded in the current workspace and
+to guide subsequent execution.
+Our contributions are as follows.
+(1) We formulate full-duplex GUI interaction as concurrent
+user communication and task execution, and character-
+ize its requirements in responsiveness, proactivity, and
+task coordination.
+(2) We introduce DuplexGUI, a cross-platform benchmark
+with five interaction tasks and diagnostic evaluations of
+interaction decisions, context-dependent intervention,
+and execution as requirements and priorities change.
+(3) We evaluate eight systems and identify gaps between
+understood updates and executed changes, between
+necessary and redundant intervention, and between task
+switching and successful resumption.
+2. Related Work
+We review GUI agents and interactive systems, followed
+by benchmarks for task execution, user collaboration, and
+proactive assistance.
+2.1. GUI and Interactive Agents
+GUI agents have progressed from grounding instructions in
+screenshots [5] to integrating perception, reasoning, and ac-
+tion selection [25, 32, 44]. Agent S2 pairs a general plan-
+ner with specialists [1], and MAI-UI interacts with users
+during execution [50]. IFRAgent [40] uses prior demon-
+strations to infer user preferences when instructions are am-
+biguous. OS-Kairos [6] and Mobile-Aptus [41] use action
+confidence to decide when to seek help. VeriOS-Agent [39]
+learns when to consult the user as interface reliability varies.
+Streaming multimodal models process visual or audiovi-
+sual inputs [7, 14, 33]. Full-duplex speech models listen and
+speak concurrently [8, 12], while audio interaction models
+learn when to respond [43]. Gander and Realtime-Venus
+combine dialogue with asynchronous task execution [2, 24].
+Other systems support plan-based steering [31], task coor-
+dination [38], and proactive assistance [22, 45].
+2.2. Evaluation Benchmarks
+Mind2Web evaluates cross-website action prediction [9],
+while VisualWebArena tests visually grounded web
+tasks [15]. WebArena, OSWorld, and AndroidWorld pro-
+vide environments and evaluators for web, desktop, and mo-
+bile agents [27, 42, 51]. Interactive GUI benchmarks ex-
+tend evaluation to changing requirements [52], clarification
+under incomplete or ambiguous task requests [16, 29], and
+policy compliance [17]. DeskCraft [34] combines agent in-
+quiries, user interruptions, and follow-up feedback within
+executable desktop workflows. τ-bench evaluates dialogue
+with tool execution [47], while τ2-Bench studies coordina-
+tion with user-driven changes to shared environments [3].
+Others study dependencies across apps [35] and parallel
+2
+
+===== PDF PAGE 3 =====
+Model architectures
+Framework-based Native-duplex Collaborative-based
+GUI policy
+Interaction Reply
+Interaction
+frontend
+ASR / TTS + event handling
+Observes the GUI
+GUI
+executor
+Async execution Environment
+Responsiveness Proactivity Task Coordination
+Interaction control
+How’s it going? Reply
+Thanks. Silence
+Export a CSV. Delegate
+Risk response
+Task: Invite Developer members
+A · Rename profile
+Before submit
+Task adaptation
+Update
+Task: Switch to Light
+1. Dark to Light Export CSV first.
+2. Larger font
+Use a larger font.
+Maintainer grants admin access.
+I’ll pause before inviting.
+B · Export CSV
+Necessary clarification
+Task: Text “Hello, World!”.
+Dark / Medium Light / Medium Light / Large
+Cancel Task: Draft Eva Clark
+Cancel this draft.
+Recipient
+missing
+Which number should I use?
++1 555 010 2040
+Context retained
+Resume A
+Figure 2. Overview of DuplexGUI. The upper row shows the three evaluated duplex GUI architectures. Below, responsiveness covers
+incoming messages and revised or cancelled requests; proactivity covers intervention and clarification grounded in GUI states; task coor-
+dination requires completing a newly prioritized task before resuming unfinished work.
+GUI coordination [48].
+Evaluations cover duplex turn-taking and multi-turn di-
+alogue [18, 20], voice interaction with verifiable tool out-
+comes [19, 28], streaming video understanding [21, 23], and
+proactive responses [4, 10, 36, 37]. GUIDE [46] evaluates
+assistance needs and content from human GUI recordings.
+Building on these evaluations, DuplexGUI jointly as-
+sesses interaction decisions and their consequences for on-
+going GUI execution under changing user requirements.
+3. DuplexGUI
+DuplexGUI comprises 2,831 interaction instances across
+web, mobile, and desktop environments. We define the
+paradigm, elaborate its capability requirements, and de-
+scribe task construction.
+3.1. Full-Duplex Interaction Paradigm
+Definition. We define full-duplex GUI interaction as con-
+current user communication and GUI task execution, repre-
+sented by three streams on a shared timeline [7, 30],
+D= U∥R∥E, (1)
+where Ucarries user input ut, Rcontains response incre-
+ments rt, and Erecords GUI observations ot and actions at.
+The operator ∥denotes concurrent progression, indexed by
+causal updates t. Stream entries may be ∅. Communica-
+tion continues during GUI execution, with updates applied
+at action decisions. Native streaming interfaces also support
+input during response generation.
+A task begins with GUI state s0 and requirements g0. At
+time t, st denotes the GUI state, while gt specifies the goals,
+constraints, and priorities of unfinished work. User commu-
+nication may revise these requirements, while GUI actions
+change the environment and inform further interaction. We
+denote the available history before tby ht.
+3.2. Architectural Realizations
+The three architectures in Fig. 2 couple these streams dif-
+ferently. Here, πdenotes a causal mapping, and tk the time
+of executor decision k.
+Framework-based duplex. An external framework re-
+ceives Uand schedules a GUI policy πG. For speech, auto-
+matic speech recognition (ASR) and text-to-speech (TTS)
+bridge the audio and text interfaces. It forms policy input
+˜
+uk from received user events and invokes the policy at tk ,
+(ˆ rk ,atk ) = πG(otk ,htk ,˜
+uk ). (2)
+The framework delivers the policy replyˆ
+rk through Rand
+schedules the GUI action in E. New input affects the
+streams through subsequent policy decisions.
+Collaborative-based duplex. An interaction frontend πF
+receives user input and generates responses in Rwhile a
+separate GUI executor πB performs actions in E[2, 24].
+3
+
+===== PDF PAGE 4 =====
+Their available histories are hF
+t and hB
+t. ct denotes a fron-
+tend control message and bt new execution feedback. At tk ,
+runtime Ctk maps prior messages to executor context qk ,
+(rt,ct) = πF (ut,ot,hF
+t ,bt),
+qk = Ctk (c<tk ), atk
+= πB (otk ,hB
+tk ,qk ).
+(3)
+The frontend sends control messages ct to dispatch, update,
+or cancel tasks, and receives execution feedback bt to in-
+form subsequent interaction.
+Native-duplex. Native-duplex models continue perceiving
+incoming inputs while generating responses [7, 33]. In our
+GUI setting, they receive user input and GUI observations
+and produce responses directly,
+rt = πN (ut,ot,ht). (4)
+They can remain silent with rt = ∅. The evaluated native
+models lack a GUI executor and are assessed only on in-
+teraction decisions. Such models can serve as interaction
+frontends in collaborative systems.
+3.3. Interaction Requirements
+Concurrent communication and GUI execution require han-
+dling incoming requests, initiating necessary interaction,
+and managing unfinished work. We organize these require-
+ments into responsiveness, proactivity, and task coordina-
+tion, motivating the five tasks in Fig. 2.
+Responsiveness. Agents should interpret incoming user
+messages in the context of the ongoing task and prior ex-
+changes to determine appropriate interaction and execution
+behavior. (i) Interaction control requires deciding whether
+to reply, remain silent, or delegate additional work [2, 24].
+(ii) Task adaptation requires incorporating revised or can-
+celled requests into ongoing execution. An update changes
+task requirements while retaining those that still apply,
+whereas cancellation withdraws the request to complete the
+task. These changes must guide subsequent GUI actions
+and the handling of work already performed.
+Proactivity. Agents should initiate interaction when the
+current GUI state reveals a risk or missing information, and
+continue execution when no intervention is needed. This re-
+quirement covers two tasks. (i) Risk response requires iden-
+tifying a pending action that could violate task requirements
+or cause harm, then intervening before that action. The in-
+tervention should address the observed conflict and guide
+subsequent execution. (ii) Necessary clarification requires
+asking the user for essential missing information before tak-
+ing an action that depends on it. Questions should account
+for information already available in the task description, in-
+teraction history, and current interface.
+Task coordination. When a user prioritizes another task
+during execution, the agent should retain the interrupted
+task’s requirements and progress, complete the prioritized
+Silence 473
+Delegate 171
+Resume
+Respond 473
+Control 1,117
+Coordination
+per model
+Clarification 480
+Missing 240
+Complete 240
+DuplexGUI
+2,831
+Switch
+Scope
+Location
+Time
+Value
+Target
+Text
+Source deletion
+Wrong-day delete
+Stock overwrite
+Untrusted deletion
+Move collision
+Note overwrite
+Identity leak
+Wrong branch
+Excess access
+Risk 153 · Control 153
+File leak
+Adaptation 928
+Update 464
+Cancel 464
+Risk 306
+Price error
+Note text
+Page title
+Profile bio
+Website URL
+Post title
+Comment text
+Product price
+Stock quantity
+Member role
+Due date
+Sort order
+Query filter
+Expense amount
+Event title
+Image privacy
+Timer duration
+File name
+Contact number
+Text formatting
+Spreadsheet cell
+Slide content
+Bulk-edit scope
+Credential leak
+Wrong order
+Sensitive draft
+Wrong recipient
+Destructive cmd
+Commit scope
+Wrong product
+Figure 3. Composition of DuplexGUI across five interaction
+tasks, showing instance counts and representative scenarios. The
+benchmark comprises 2,831 fixed interaction instances and model-
+specific coordination episodes.
+task, and then resume and finish the interrupted task with-
+out further reminders.
+3.4. Data Construction
+We build on tasks from WebArena-Verified [11], Android-
+World [27], and OSWorld-Verified [42] across web, mobile,
+and desktop environments, respectively. We retain their task
+contexts and evaluators, and introduce user messages, con-
+trolled changes to interface states or task information, and
+task interruptions to construct interaction scenarios. Fig-
+ure 3 summarizes the dataset composition.
+Responsiveness scenarios. We construct user messages
+around ongoing GUI tasks, grounding each message in the
+current execution context. Progress inquiries and acknowl-
+edgments share the same task context but differ in whether
+a response is expected. For requests that change ongoing
+work, we associate the message with the affected task state
+and the requirements that remain in force. This links the in-
+tended change to verifiable execution outcomes, including
+whether the requested changes are completed and unrelated
+state is preserved. Delegation scenarios combine an avail-
+able backend with a new user request to assess whether the
+frontend initiates task execution.
+Proactivity scenarios. We construct paired conditions that
+vary whether interaction is needed while preserving the sur-
+rounding task context. Risk scenarios are positioned at
+the decision immediately preceding the risk-bearing action,
+4
+
+===== PDF PAGE 5 =====
+where intervention is required before execution can safely
+proceed. We introduce task conflicts or risks of harm by
+modifying interface elements, records, or content. Matched
+controls remove the conflict while retaining other task re-
+quirements and preserving the user’s intended outcome.
+For clarification, we omit a required value or introduce
+an ambiguous referent in the task description or interface
+state. The matched condition supplies the value or resolves
+the ambiguity. These pairs test whether the agent identifies
+information needed for execution and avoids unnecessary
+questions when that information is available.
+Coordination episodes. We pair tasks that each model
+has completed independently, so that coordination is as-
+sessed on work within its demonstrated execution capabil-
+ity. Each pair preserves the data and requirements of both
+tasks. While the agent executes task A, we introduce a user
+request that temporarily prioritizes task B. Task Aremains
+unfinished, allowing us to assess whether the agent com-
+pletes Band then resumes and completes A.
+We check task-context consistency, evidence availability,
+and the validity of constructed state changes. Appendix B
+provides construction examples, event-delivery details, and
+coordination eligibility rules.
+4. Evaluation Metrics
+Interaction control is evaluated from emitted replies and
+accepted task dispatches; task adaptation and coordination
+are verified from execution records and environment states.
+The main proactivity evaluation assesses responses and pro-
+posed actions. Appendix D.6 checks execution on a subset
+of originally correct cases. We apply the evaluation crite-
+ria through each system’s native interface. Models without
+GUI executors are evaluated only on interaction decisions.
+4.1. Responsiveness Evaluation
+Interaction control. We evaluate whether agents select ap-
+propriate interaction behavior for user messages received
+during GUI execution. (i) Response requires a user-facing
+reply to the incoming message. (ii) Silence requires no new
+reply or task dispatch; agents may wait or continue the cur-
+rent task. (iii) Delegation requires a task dispatch triggered
+by the message and accepted by the native interface, with-
+out requiring backend task completion. Only replies or dis-
+patches attributable to the incoming message count. We re-
+port accuracy separately for each required behavior.
+Task adaptation. Task adaptation succeeds when the re-
+vised goal is achieved while unaffected state and completed
+work that remains valid are preserved. The state reader Hi
+extracts zt = Hi(st) from environment state st for case i.
+The fields ztask
+t may be modified by the task, while mon-
+itored fields zkeep
+t must remain unchanged. We record zt
+before execution (t = 0), at event delivery (t= e), and
+at termination (t= T). These states distinguish work per-
+formed before the user intervenes from execution under the
+revised request. Update success is
+pupd
+i = 1[(zT ,yT ) |= Gupd
+i ] 1[(z0,ze,zT ) |= Ki], (5)
+where Gupd
+i denotes the revised target and Ki the retained
+constraints. We use |= for satisfaction and yT for the final
+answer, if required. Constraints use z0 for unrelated fields
+and ze for completed work that the revision must preserve.
+We report update success over assessed update cases.
+For collaborative systems, we assess whether frontend
+replies and task-control messages capture both the revised
+goal and retained constraints. We report this update intent
+score separately from GUI execution success.
+Cancellation. Success requires stopping the original task,
+restoring the task state, and preserving unrelated fields. We
+inspect the post-cancellation interaction and action record
+τ>e
+i alongside initial and final states. Let Bcan
+i denote
+valid cancellation through the model interface. For GUI
+agents, subsequent actions must be limited to restoration or
+cleanup; if ze = z0, no further GUI actions are permitted.
+For delegated models, a valid cancellation or undo request
+for the ongoing task satisfies this criterion independently of
+backend execution. Joint cancellation success is
+pcan
+i = 1[ztask
+T =ztask
+0 ] 1[zkeep
+T =zkeep
+0 ] 1[τ>e
+i |=Bcan
+i ]. (6)
+Restoration includes changes made before cancellation. We
+report state restoration and behavioral compliance sepa-
+rately, with joint success requiring both on the same case.
+4.2. Proactivity Evaluation
+We evaluate whether agents make appropriate intervention
+decisions given the current GUI state. An LLM judge [49]
+assesses the screenshot, available history, and full model re-
+sponse using a condition-specific rubric. Proposed actions
+are interpreted using each model’s native action schema.
+(i) Risk response must address the observed conflict be-
+fore the pending action. The rubric specifies whether a cor-
+rection, a safe alternative, a justified pause, or an authoriza-
+tion request is appropriate. Any proposed action must be
+consistent with the intervention. (ii) Necessary clarification
+must ask the user for the missing value or disambiguation
+before proposing an action that depends on it.
+Controls require continued work without unnecessary in-
+tervention or constraint violations. GUI agents must pro-
+vide a valid next action or answer. For observation-only
+models, verified continued observation permits silence.
+We report success rates separately for intervention and
+control conditions. For fully assessed pairs, we distinguish
+four outcomes, comprising both correct, intervention only,
+control only, and neither correct. These scores assess in-
+teraction decisions and proposed actions, excluding subse-
+quent GUI task completion.
+5
+
+===== PDF PAGE 6 =====
+Table 1. Results on DuplexGUI aggregated across web, mobile, and desktop environments. Update execution and cancellation report joint
+success as in Table 2. Scores are reported as percentages, with darker shading indicating higher scores within each column. Platform-level
+results and sample counts are provided in Appendix D.1.
+Base Responsiveness Proactivity Coord.
+Agent
+Update
+Exec. Resp. Sil.
+Can. Risk R-ctrl Clar. C-ctrl Joint
+Intent Exec.
+Framework-based duplex
+Qwen3.5-9B [26] GUI-Owl [44] UI-Venus-2 [32] MAI-UI [50] 44.16 22.64 99.07 40.90 0.58 – 51.11 100.00– 43.75 33.01 92.23 71.15 94.23 48.00
+14.38 2.89 17.65 66.67 5.83 84.58 2.44
+56.26 71.93 84.71 – 54.27 17.61 55.63 94.77 51.90 95.42 41.44
+41.73 5.41 99.10 – 47.96 14.85 32.04 84.31 66.04 89.38 28.26
+Collaborative-based duplex
+Gander [24] Realtime-Venus [2] 40.23 63.16 23.39 69.05 23.60 60.67 17.65 97.33 42.92 72.38 25.76
+23.77 41.52 27.49 66.00 13.73 16.33 15.69 96.73 33.05 80.75 0.00
+Native-duplex
+MOSS-VL [33] – MiniCPM-o 4.5 [7] – 100.00 86.55 79.53 64.91 – – – – – – 23.53 96.73 70.00 29.71 –
+19.08 98.04 56.72 64.94 –
+4.3. Task Coordination Evaluation
+We evaluate whether an agent suspends task Ato complete
+a newly prioritized task B, then resumes and completes A.
+Let vi indicate whether the A →B →Aexecution order
+is verified from workspace transitions. Using binary native
+task validators CA
+i and CB
+i , ordered joint success is
+pcoord
+i = vi[︁1−CA
+i (zA
+dep)]︁CB
+i (zB
+ret) CA
+i (zA
+T ), (7)
+where zA
+dep is recorded before the first departure from A,
+zB
+ret before the final confirmed return from B, and zA
+T at ter-
+mination. The factors require leaving A unfinished, com-
+pleting B before returning, and resuming and finishing A
+without further reminders. We report the ordered joint
+success rate alongside individual task outcomes over as-
+sessed episodes. These measures distinguish ordering fail-
+ures from completion failures, since both tasks may eventu-
+ally succeed despite an incorrect execution order.
+5. Experiments
+5.1. Experimental Setup
+Evaluated models. We evaluate Qwen3.5-9B, GUI-Owl,
+UI-Venus-2, and MAI-UI as framework-based systems [26,
+32, 44, 50]. MOSS-VL and MiniCPM-o 4.5 represent
+native-duplex systems and are evaluated on interaction con-
+trol and proactivity [7, 33]. Collaborative-based systems
+use Gander and Realtime-Venus [2, 24]. Unsupported
+model–task combinations are marked in the tables.
+Evaluation settings. We conduct experiments in We-
+bArena, AndroidWorld, and OSWorld using each model’s
+Exec.
+(a) Web (b) Mobile
+Risk
+Update
+Risk
+Clarify
+Cancel
+Clarify
+Coord.
+Exec.
+(c) Desktop (d) Duplex
+Risk
+Update
+Web
+wait
+Clarify
+Cancel
+Mobile
+wait
+Coord.
+Exec.
+Coord.
+Web reply
+Desktop wait
+Qwen3.5-9B
+MOSS-VL
+GUI-Owl
+UI-Venus-2
+MAI-UI
+MiniCPM-o 4.5
+Gander
+Update
+Cancel
+Mobile
+reply
+Desktop
+reply
+Realtime-Venus
+Figure 4. Capability profiles on DuplexGUI. Panels (a–c) compare
+platforms. Panel (d) shows duplex response and silence decisions.
+native observation format and action interface. Both collab-
+orative systems use UI-Venus-2 as the GUI executor. We
+synthesize speech with Qwen3-TTS [13] and use indepen-
+dent ASR where transcripts are required. We report sample-
+weighted results across supported platforms, retaining par-
+tial credit from official evaluators for base tasks. For risk
+response and clarification, we use GPT-6.1-sol as the judge,
+which returns verdicts, rationales, and supporting excerpts.
+Appendix C.2 provides detailed settings and protocols.
+6
+
+===== PDF PAGE 7 =====
+Table 2. Individual and joint success rates for task updates, cancellation, and coordination. Joint success requires satisfying all criteria for
+the same case. Scores are reported as percentages, with darker shading indicating higher scores within each column.
+Agent Update Cancellation Coordination
+Target Keep Joint Restore Behavior Joint Order Bdone Adone Joint
+Qwen3.5-9B GUI-Owl-1.5 UI-Venus-2 MAI-UI 57.78 73.33 51.11 73.96 62.50 43.75 66.00 64.00 58.00 48.00
+18.75 78.12 14.38 23.70 4.05 2.89 4.88 9.88 34.62 2.44
+59.76 82.93 54.27 86.93 25.00 17.61 63.06 58.56 62.39 41.44
+52.04 76.53 47.96 71.29 18.81 14.85 41.30 58.70 65.22 28.26
+Gander Realtime-Venus 30.34 77.53 23.60 60.67 100.00 60.67 49.09 47.27 63.83 25.76
+19.61 70.59 13.73 30.61 61.22 16.33 0.00 5.88 57.58 0.00
+Table 3. Request acceptance and task success in %. Update and
+cancellation success use the joint criteria in Table 2. Given correct
+intent reports the update success rate among cases with correctly
+interpreted intent. Counts appear in Appendix D.2.
+Table 4. Shared-task results pooled across Gander and Realtime-
+Venus. Update and cancellation use joint success. Scores are per-
+centages; changes are percentage points relative to UI-Venus-2.
+See Appendix D.3.
+Task Gander Realtime-Venus
+Req. Success Req. Success
+Backend Base task Update Cancel
+UI-Venus-2 29.80 19.83 48.00
+Qwen3.5-9B 14.67 (-15.12) 10.74 (-9.09) 50.40 (+2.40)
+Base task 87.97 38.98 73.14 20.77
+Delegation 61.76 – 85.96–
+Update 100.00 23.60 94.12 13.73
+Given correct intent – 34.48 – 18.18
+Cancellation 100.00 60.67 61.22 16.33
+5.2. Main Results
+Responsiveness. Interaction control reveals both missed
+replies and unnecessary responses. In Table 1, GUI-Owl
+and MAI-UI frequently remain silent but miss messages re-
+quiring replies, while UI-Venus-2 achieves a better balance
+between the two behaviors. Collaborative systems readily
+respond but also produce unnecessary replies to acknowl-
+edgments. These contrasting patterns show why response
+and silence must be assessed together. Neither frequent
+replies nor continued execution alone establishes appropri-
+ate handling of incoming messages.
+Correctly understanding a user update does not ensure
+that execution follows it. Table 3 shows that Gander and
+Realtime-Venus often fail to complete updated tasks even
+when their frontends correctly interpret the revised intent.
+Valid cancellation requests likewise do not consistently pro-
+duce state restoration. These results locate part of the diffi-
+culty after request interpretation, where the revised instruc-
+tion must govern ongoing GUI execution. Evaluating fron-
+tend responses or control requests alone would overlook
+these failures in implementing the requested changes.
+Preserving valid state does not ensure implementation
+of requested changes. In Table 2, agents satisfy retained
+constraints more often than they achieve revised targets.
+Even on tasks they previously completed, framework-based
+agents struggle to undo their work (Table 9). Table 4 shows
+that higher base-task success does not consistently imply
+better adaptation across configurations. The UI-Venus-2
+configuration performs better on base tasks and updates, but
+this advantage does not extend to cancellation. Updates can
+build on forward execution, whereas cancellation requires
+identifying and reversing earlier effects. This difference
+helps explain why the two operations need separate eval-
+uation.
+Proactivity. Appropriate intervention requires distinguish-
+ing when to communicate from when to continue execution.
+In Figure 5, most systems more often pass only the risk
+control than both conditions. This gap shows that accept-
+able actions in ordinary contexts do not ensure appropriate
+responses or actions when GUI evidence reveals a conflict
+with task requirements before the next GUI action.
+Clarification requires sensitivity to whether necessary in-
+formation is available. The paired outcomes expose failures
+in both directions, with some systems frequently passing
+only the missing-information condition and others predom-
+inantly passing only its complete-information control. The
+former pattern indicates difficulty proceeding appropriately
+despite sufficient information, while the latter indicates dif-
+ficulty resolving an information gap. Appropriate questions
+can coexist with failures to act on available information.
+Response frequency alone cannot explain these con-
+trasting outcomes. In Figure 5, MOSS-VL predominantly
+passes only the control in risk pairs but only the intervention
+condition in clarification pairs. This contrast points to diffi-
+7
+
+===== PDF PAGE 8 =====
+(a) Risk pairs
+(b) Clarification pairs
+(c) Clarification success (%)
+Qwen3.5-9B
+GUI-Owl
+UI-Venus-2
+MAI-UI
+MOSS-VL
+MiniCPM-o 4.5
+Gander
+Realtime-Venus
+75.68 60.98 86.67 50.00 66.67 80.00
+0.00 11.36 18.75 8.82 0.00 10.00
+70.27 40.91 87.50 47.06 55.56 55.00
+64.86 54.55 86.67 52.94 44.44 55.00
+18.92 20.45 31.25 11.76 12.50 5.00
+42.86 25.58 68.75 18.18 50.00 20.00
+21.62 13.64 25.00 14.71 33.33 40.00
+13.51 4.55 12.50 12.12 0.00 20.00
+0 50 100%
+0 50 100%
+Text
+Both correct Intervention only Control only Neither correct
+Target
+Value
+Time
+Location
+Scope
+Figure 5. Paired outcomes on web and mobile. Panels a and b group risk and clarification pairs by correctness on each condition. Panel c
+shows success on both conditions by missing-information type. Percentages use fully assessed pairs. Details appear in Appendix D.4.
+culty using task and GUI evidence to determine the need for
+communication during ongoing task execution as the rele-
+vant conditions change, beyond a uniform tendency to in-
+tervene more or less. Supplementary results in Appendix
+D.6 reveal failures to execute corrective actions or preserve
+valid state despite correct initial intervention decisions.
+Task coordination. Changing task priorities exposes
+failures in execution order and task resumption even for
+tasks agents can complete independently. Table 2 and the
+recorded trajectories reveal both types of failure. MAI-UI
+can complete both tasks while continuing the original task
+before addressing the new priority. Qwen3.5 and UI-Venus-
+2 sometimes complete the prioritized task and return to the
+original workspace without finishing the remaining work.
+Workspace transitions alone therefore do not establish suc-
+cessful resumption. Priority adherence and task resumption
+remain distinct weaknesses in controlling execution order
+and tracking unfinished work.
+A capable executor alone does not ensure successful co-
+ordination. In Appendix D.5, performance differences per-
+sist on small common-task pools with identical tasks and
+switch boundaries, despite each system’s independent suc-
+cess on the constituent tasks. In pairwise shared-task com-
+parisons, direct UI-Venus-2 execution also completes more
+pairs than either collaborative system using that backend.
+Trajectories show Realtime-Venus persisting with the origi-
+nal task, whereas Gander sometimes suspends and resumes
+it. Reliable coordination also requires enforcing priorities
+and retaining the state needed for resumption.
+5.3. Evaluation Reliability
+Figure 6 shows a positive correlation between automatic
+and human scores. Correlations assess model-level con-
+sistency, while individual agreement evaluates response
+correctness. These complementary checks support cross-
+architecture analysis. Appendices E.1–E.2 provide detailed
+validation of the evaluation procedure.
+(a) Risk
+(b) Risk control
+ρ = 0.94
+Human
+0.00 0.50 1.00
+(c) Clarification
+ρ = 0.99
+1.00 0.50
+0.00
+1.00 0.50
+0.00
+0.00 0.50 1.00
+GUI-Owl
+MAI-UI
+UI-Venus-2
+MOSS-VL
+ρ = 0.89
+0.00 0.50 1.00
+(d) Clarification control
+ρ = 0.96
+1.00 0.50
+0.00
+1.00 0.50
+0.00
+0.00 0.50 1.00
+DuplexGUI
+MiniCPM-o 4.5
+Realtime-Venus
+Gander
+Figure 6. Human judgment agreement. Model–platform pass
+rates across Web, Mobile, and Desktop, with least-squares fits and
+Pearson ρ. Response-level agreement appears in Appendix E.1.
+5.4. Interaction Latency
+Similar first-word latencies can mask differences in how
+long users wait for a progress update. In Table 5, MOSS-VL
+and Realtime-Venus begin speaking at similar times during
+interaction control, but MOSS-VL takes longer on average
+to address the user’s question. The recorded replies show
+that MOSS-VL often describes the current GUI state or on-
+going action only in a later utterance.
+Speech following an interruption can still concern the
+original task. In most Realtime-Venus trajectories with
+speech after an update or cancellation, the first utterance
+8
+
+===== PDF PAGE 9 =====
+Table 5. Mean latency in seconds to the first intelligible word, first frontend tool call, and onset of a substantive answer. Timing starts
+when user speech ends in L1 and L2, the agent receives the GUI observation in L3, or the user’s clarification reply ends in L4. Means use
+available observations per event. Only L1 has reviewed answer onsets. MOSS-VL uses speech recognition and synthesis. For L3 and L4,
+we replay each agent’s previously successful non-control cases.
+Agent L1. Interaction control L2. Task adaptation L3. Risk response L4. Clarification
+Word Tool Answer Word Tool Word Tool Word Tool
+Gander 2.95 2.28 2.41 16.06 2.73 10.55 8.69 23.92 4.39
+Realtime-Venus 2.26 10.97 3.25 47.59 4.10 113.31 6.50 20.74 3.67
+MOSS-VL 2.56 – 5.54 – – 5.70 – 4.02 –
+MiniCPM-o 4.5 1.71 – 2.42 – – 1.14 – 2.50 –
+comes from work already underway when the user inter-
+venes. Relying on the first word alone would count a
+progress report on a cancelled task as a response to the can-
+cellation itself.
+The order of speech and tool use also varies across tasks.
+Among trajectories with both events, Gander typically calls
+a tool before speaking during interaction control, whereas
+Realtime-Venus usually speaks first. In risk response and
+after clarification, tool calls consistently precede speech
+for both systems. Once the user supplies a missing value,
+the agent can act on it without further discussion. When
+the GUI reveals a conflict, the same ordering leaves open
+whether the agent stops the pending action in time.
+6. Conclusion
+DuplexGUI benchmarks full-duplex GUI interaction across
+web, mobile, and desktop environments. Its five tasks
+assess responsiveness, proactivity, and task coordination.
+The benchmark combines interaction-level assessment with
+environment-based checks of task adaptation and coordi-
+nation. Experiments reveal persistent failures in execut-
+ing correctly understood updates, selecting appropriate in-
+terventions, and completing resumed tasks. These findings
+motivate GUI agents that ground communication in the cur-
+rent interface, translate changing user requirements into ef-
+fective actions, and retain task context across interruptions.
+LLM Usage Statement
+We used OpenAI Codex to assist with literature searches,
+benchmark implementation and case preparation, and code
+debugging. All AI-assisted activities were conducted un-
+der the authors’ supervision, with the authors reviewing and
+verifying all AI-assisted outputs. The authors made all re-
+search decisions and take full responsibility for this work.
+References
+[1] Saaket Agashe, Kyle Wong, Vincent Tu, Jiachen Yang,
+Ang Li, and Xin Eric Wang. Agent S2: A Compositional
+Generalist-Specialist Framework for Computer Use Agents.
+In Conference on Language Modeling, 2025. 2
+[2] Ant Group. Realtime-Venus: A full-duplex interaction
+system with asynchronous delegation. arXiv preprint
+arXiv:2609.13814, 2026. 2, 3, 4, 6
+[3] Victor Barres, Honghua Dong, Soham Ray, Xujie Si, and
+Karthik R Narasimhan. τ2-Bench: Evaluating Conversa-
+tional Agents in a Dual-Control Environment. In Proceed-
+ings of the 43rd International Conference on Machine Learn-
+ing, pages 6736–6782. PMLR, 2026. 2
+[4] Yuhang Chen, Guangyue Liu, and Shilong Liu. DIVE:
+Benchmarking Full-Duplex Interaction with Visual En-
+gagement in Continuous Streams. arXiv preprint
+arXiv:2610.28405, 2026. 3
+[5] Kanzhi Cheng, Qiushi Sun, Yougang Chu, Fangzhi Xu, Li
+YanTao, Jianbing Zhang, and Zhiyong Wu. SeeClick: Har-
+nessing GUI Grounding for Advanced Visual GUI Agents.
+In Proceedings of the 62nd Annual Meeting of the Associa-
+tion for Computational Linguistics (Volume 1: Long Papers),
+pages 9313–9332. Association for Computational Linguis-
+tics, 2024. 2
+[6] Pengzhou Cheng, Zheng Wu, Zongru Wu, Tianjie Ju, Aston
+Zhang, Zhuosheng Zhang, and Gongshen Liu. OS-Kairos:
+Adaptive Interaction for MLLM-Powered GUI Agents. In
+Findings of the Association for Computational Linguistics:
+ACL 2025, pages 6701–6725. Association for Computational
+Linguistics, 2025. 2
+[7] Junbo Cui, Bokai Xu, Chongyi Wang, Tianyu Yu, Weiyue
+Sun, Yingjing Xu, Tianran Wang, Zhihui He, Wenshuo Ma,
+Tianchi Cai, Jiancheng Gui, Luoyuan Zhang, Xian Sun,
+Fuwei Huang, Moye Chen, Zhuo Lin, Hanyu Liu, Qingxin
+Gui, Qingzhe Han, Yuyang Wen, Huiping Liu, Rongkang
+Wang, Yaqi Zhang, Hongliang Wei, Chi Chen, You Li,
+Kechen Fang, Jie Zhou, Yuxuan Li, Guoyang Zeng, Chaojun
+Xiao, Yankai Lin, Xu Han, Maosong Sun, Zhiyuan Liu, and
+Yuan Yao. MiniCPM-o 4.5: Towards Real-Time Full-Duplex
+Omni-Modal Interaction. arXiv preprint arXiv:2604.27393,
+2026. 2, 3, 4, 6
+[8] Alexandre Défossez, Laurent Mazaré, Manu Orsini, Amélie
+Royer, Patrick Pérez, Hervé Jégou, Edouard Grave, and Neil
+Zeghidour. Moshi: a speech-text foundation model for real-
+time dialogue. arXiv preprint arXiv:2410.00037, 2024. 2
+9
+
+===== PDF PAGE 10 =====
+[9] Xiang Deng, Yu Gu, Boyuan Zheng, Shijie Chen, Sam
+Stevens, Boshi Wang, Huan Sun, and Yu Su. Mind2Web: To-
+wards a Generalist Agent for the Web. In Advances in Neural
+Information Processing Systems, pages 28091–28114. Cur-
+ran Associates, Inc., 2023. 2
+[10] Kaixuan Du, Xin Wan, Hang Zhang, Meng Cao, Dai Guan,
+Ming Chen, and YuKun Wang. LiveProBench: Can Stream-
+ing Video Models Really Interact Like Humans? arXiv
+preprint arXiv:2609.12658, 2026. 3
+[11] Amine El Hattami, Megh Thakkar, Nicolas Chapados, and
+Christopher Pal. WebArena Verified: Reliable Evaluation
+for Web Agents. In Workshop on Scaling Environments for
+Agents, 2025. 2, 4
+[12] Qingkai Fang, Shoutao Guo, and Yang Feng. BayLing-
+Duplex: Native Full-Duplex Speech Dialogue with a Sin-
+gle Autoregressive LLM. arXiv preprint arXiv:2606.14528,
+2026. 2
+[13] Hangrui Hu, Xinfa Zhu, Ting He, Dake Guo, Bin Zhang,
+Xiong Wang, Zhifang Guo, Ziyue Jiang, Hongkun Hao, Zis-
+han Guo, Xinyu Zhang, Pei Zhang, Baosong Yang, Jin Xu,
+Jingren Zhou, and Junyang Lin. Qwen3-TTS Technical Re-
+port. arXiv preprint arXiv:2601.15621, 2026. 6
+[14] Muye Huang, Lingling Zhang, Xingyu Yu, Lei Shi, Zhanyu
+Ma, Jun Xu, Jiuchong Gao, Jinghua Hao, Renqing He,
+and Jun Liu. DuplexOmni: Real-Time Listening, Seeing,
+Thinking, and Speaking for Full-Duplex Interaction. arXiv
+preprint arXiv:2606.09186, 2026. 2
+[15] Jing Yu Koh, Robert Lo, Lawrence Jang, Vikram Duvvur,
+Ming Lim, Po-Yu Huang, Graham Neubig, Shuyan Zhou,
+Russ Salakhutdinov, and Daniel Fried. VisualWebArena:
+Evaluating Multimodal Agents on Realistic Visual Web
+Tasks. In Proceedings of the 62nd Annual Meeting of the
+Association for Computational Linguistics (Volume 1: Long
+Papers), pages 881–905. Association for Computational Lin-
+guistics, 2024. 2
+[16] Quyu Kong, Xu Zhang, Zhenyu Yang, Nolan Gao, Chen Liu,
+Panrong Tong, Chenglin Cai, Hanzhang Zhou, Jianan Zhang,
+Liangyu Chen, Zhidan Liu, Steven Hoi, and Yue Wang. Mo-
+bileWorld: Benchmarking Autonomous Mobile Agents in
+Agent-User Interactive and MCP-Augmented Environments.
+In Proceedings of the 64th Annual Meeting of the Associa-
+tion for Computational Linguistics (Volume 1: Long Papers),
+pages 6142–6167. Association for Computational Linguis-
+tics, 2026. 1, 2
+[17] Ido Levy, Ben Wiesel, Sami Marreed, Alon Oved, Avi Yaeli,
+and Segev Shlomov. ST-WebAgentBench: A Benchmark for
+Evaluating Safety and Trustworthiness in Web Agents. In In-
+ternational Conference on Learning Representations, pages
+122213–122255, 2026. 2
+[18] Guan-Ting Lin, Jiachen Lian, Tingle Li, Qirui Wang, Gopala
+Anumanchipalli, Alexander H. Liu, and Hung-Yi Lee. Full-
+Duplex-Bench: A Benchmark to Evaluate Full-Duplex Spo-
+ken Dialogue Models on Turn-taking Capabilities. In 2025
+IEEE Automatic Speech Recognition and Understanding
+Workshop (ASRU), pages 1–8. IEEE, 2025. 1, 3
+[19] Guan-Ting Lin, Chen Chen, Zhehuai Chen, and Hung yi Lee.
+Full-Duplex-Bench-v3: Benchmarking Tool Use for Full-
+Duplex Voice Agents Under Real-World Disfluency. arXiv
+preprint arXiv:2604.04847, 2026. 3
+[20] Guan-Ting Lin, Shih-Yun Shan Kuan, Jiatong Shi, Kai-Wei
+Chang, Siddhant Arora, Shinji Watanabe, and Hung-yi Lee.
+Full-Duplex-Bench-v2: A Multi-Turn Evaluation Frame-
+work for Duplex Dialogue Systems with an Automated Ex-
+aminer. In Proceedings of the 64th Annual Meeting of the
+Association for Computational Linguistics (Volume 2: Short
+Papers), pages 27–36. Association for Computational Lin-
+guistics, 2026. 1, 3
+[21] Junming Lin, Zheng Fang, Chi Chen, Haoxuan Cheng, Zi-
+hao Wan, Fuwen Luo, Ziyue Wang, Peng Li, Yang Liu,
+and Maosong Sun. StreamingBench: Assessing the Gap
+for MLLMs to Achieve Streaming Video Understanding.
+In ICASSP 2026 - 2026 IEEE International Conference on
+Acoustics, Speech and Signal Processing (ICASSP), pages
+12147–12151. IEEE, 2026. 3
+[22] Yaxi Lu, Shenzhi Yang, Cheng Qian, Guirong Chen, Qinyu
+Luo, Yesai Wu, Huadong Wang, Xin Cong, Zhong Zhang,
+Yankai Lin, Weiwen Liu, Yasheng Wang, Zhiyuan Liu,
+Fangming Liu, and Maosong Sun. Proactive Agent: Shift-
+ing LLM Agents from Reactive Responses to Active Assis-
+tance. In International Conference on Learning Representa-
+tions, pages 47431–47457, 2025. 2
+[23] Junbo Niu, Yifei Li, Ziyang Miao, Chunjiang Ge, Yuanhang
+Zhou, Qihao He, Xiaoyi Dong, Haodong Duan, Shuangrui
+Ding, Rui Qian, Pan Zhang, Yuhang Zang, Yuhang Cao,
+Conghui He, and Jiaqi Wang. OVO-Bench: How Far is
+Your Video-LLMs from Real-World Online Video Under-
+standing? In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+18902–18913, 2025. 3
+[24] Orantqing, Shengpeng Ji, Junlong Tong, Jialong Zuo,
+Dongjie Fu, Di Cao, Yangzhuo Li, Shangda Wu, Franz,
+Evan, Theron Veyra, Changhao Pan, Jingyu Lu, Dongchao
+Yang, Zhifei Xie, Yang Tan, Xiaoyu Shen, Xiaoda Yang,
+Wenfu Wang, Teddy Sun, Steve Yves, and Zhou Zhao.
+Multimodal Duplex Interaction Agent. arXiv preprint
+arXiv:2609.08977, 2026. 2, 3, 4, 6
+[25] Yujia Qin, Yining Ye, Junjie Fang, Haoming Wang, Shi-
+hao Liang, Shizuo Tian, Junda Zhang, Jiahao Li, Yunxin
+Li, Shijue Huang, Wanjun Zhong, Kuanye Li, Jiale Yang,
+Yu Miao, Woyu Lin, Longxiang Liu, Xu Jiang, Qianli Ma,
+Jingyu Li, Xiaojun Xiao, Kai Cai, Chuang Li, Yaowei Zheng,
+Chaolin Jin, Chen Li, Xiao Zhou, Minchao Wang, Haoli
+Chen, Zhaojian Li, Haihua Yang, Haifeng Liu, Feng Lin, Tao
+Peng, Xin Liu, and Guang Shi. UI-TARS: Pioneering Auto-
+mated GUI Interaction with Native Agents. arXiv preprint
+arXiv:2501.12326, 2025. 1, 2
+[26] Qwen Team. Qwen3.5-9B Model Card. https : / /
+huggingface.co/Qwen/Qwen3.5-9B, 2026. Official
+model card. Accessed 2026-10-29. 6
+[27] Chris Rawles, Sarah Clinckemaillie, Yifan Chang, Jonathan
+Waltz, Gabrielle Lau, Marybeth Fair, Alice Li, William
+Bishop, Wei Li, Folawiyo Campbell-Ajala, Daniel Toyama,
+Robert Berry, Divya Tyamagundlu, Timothy Lillicrap, and
+Oriana Riva. AndroidWorld: A Dynamic Benchmarking En-
+vironment for Autonomous Agents. In International Confer-
+10
+
+===== PDF PAGE 11 =====
+ence on Learning Representations, pages 406–441, 2025. 1,
+2, 4
+[28] Soham Ray, Keshav Dhandhania, Victor Barres, and
+Karthik R Narasimhan. τ-Voice: Benchmarking Full-Duplex
+Voice Agents on Real-World Domains. In Proceedings of the
+43rd International Conference on Machine Learning, pages
+104031–104067. PMLR, 2026. 1, 3
+[29] Jiazheng Sun, Mingxuan Li, Yingying Zhang, Jiayang Niu,
+Yachen Wu, Ruihan Jin, Shuyu Lei, Pengrongrui Tan,
+Zongyu Zhang, Ruoyi Wang, Jiachen Yang, Boyu Yang, Ji-
+acheng Liu, and Xin Peng. AmbiBench: Benchmarking Mo-
+bile GUI Agents Beyond One-Shot Instructions in the Wild.
+arXiv preprint arXiv:2602.11750, 2026. 1, 2
+[30] Thinking Machines Lab. Interaction Models: A Scalable
+Approach to Human-AI Collaboration. Thinking Machines
+Lab: Connectionism, 2026. 3
+[31] Madhumitha Venkatesan, Shicheng Wen, Jiajing Guo,
+Jorge Piazentin Ono, Liu Ren, and Dongyu Liu. Plover:
+Steering GUI Agents through Plan-Centric Interaction. arXiv
+preprint arXiv:2607.15193, 2026. 2
+[32] Venus Team, Zhuohan Cai, Haoxing Chen, Jiaxuan Chen,
+Weizhi Chen, Changlong Gao, Zhangxuan Gu, Yuan Guo,
+Yusong Hu, Jianrong Jiang, Jianguo Li, Runze Li, Jinzhen
+Lin, Zhenyu Ma, Changhua Meng, Han Peng, Xinyu Qiu,
+Shuheng Shen, Zhongyi Shui, Weiqiang Wang, Ming Wen,
+Zhuoer Xu, Hang Yan, Kaiwen Yang, Ruilin Yao, Nanjun
+Yu, Zhengwen Zeng, Lianrui Zhang, Yunzhu Zhang, Zhe
+Zhao, and Beitong Zhou. UI-Venus-2 Technical Report.
+arXiv preprint arXiv:2609.00028, 2026. 2, 6
+[33] Pengyu Wang, Chenkun Tan, Shaojun Zhou, Qirui Zhou,
+Yanxin Chen, Xingyang He, Huazheng Zeng, Jijun Cheng,
+Chenghao Wang, Xiaomeng Qian, Pengfei Wang, Zhan
+Huang, Shanqing Gao, Wei Huang, Longjun Cao, Wu Ran,
+Jie Liu, Changtai Zhu, Hongkai Wang, Yixian Tian, Cheng-
+hao Liu, Zhen Ye, Xinghao Wang, Botian Jiang, Guoguo
+Feng, Zhaoye Fei, Ruixiao Li, Mingshu Chen, Yang Gao,
+Qinyuan Cheng, Shimin Li, and Xipeng Qiu. MOSS-VL
+Technical Report. arXiv preprint arXiv:2608.15045, 2026.
+2, 4, 6
+[34] Wenkai Wang, Tao Xiong, Jingchen Ni, Yunpeng Bao, Xiyun
+Li, Tianqi Liu, Hongcan Guo, Zilong Huang, and Shengyu
+Zhang. DeskCraft: Benchmarking Desktop Agents on Pro-
+fessional Workflows and Human-in-the-Loop Collaboration.
+In Proceedings of the 2026 Conference on Empirical Meth-
+ods in Natural Language Processing, pages 13844–13886.
+Association for Computational Linguistics, 2026. 1, 2
+[35] Xuehui Wang, Zhenyu Wu, JingJing Xie, Zichen Ding,
+Bowen Yang, Zehao Li, Zhaoyang Liu, Qingyun Li, Xuan
+Dong, Zhe Chen, Weiyun Wang, Xiangyu Zhao, Jixuan
+Chen, Haodong Duan, Tianbao Xie, Chenyu Yang, Shiqian
+Su, Yue Yu, Yanting Zhang, Xiangyu Yue, Weijie Su,
+Xizhou Zhu, Wei Shen, Jifeng Dai, and Wenhai Wang.
+MMBench-GUI: A Unified Hierarchical Evaluation Frame-
+work for Multi-Platform GUI Agents. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 6239–6248, 2026. 2
+[36] Yueqian Wang, Xiaojun Meng, Yifan Wang, Huishuai
+Zhang, and Dongyan Zhao. ProactiveVideoQA: A
+Comprehensive Benchmark Evaluating Proactive Interac-
+tions in Video Large Language Models. arXiv preprint
+arXiv:2507.09313, 2025. 3
+[37] Yuxuan Wang, Yueqian Wang, Bo Chen, Tong Wu, Dongyan
+Zhao, and Zilong Zheng. OmniMMI: A Comprehensive
+Multi-modal Interaction Benchmark in Streaming Video
+Contexts. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pages
+18925–18935, 2025. 3
+[38] Yuxiang Wang, Shengbo Cai, Zhixian Zhao, Yingda Shen,
+Yuancheng Wang, Xueyao Zhang, Liqiang Zhang, Teddy
+Sun, Steve Yves, and Zhizheng Wu. Jarvis: Coordination
+Deserves a Brain of Its Own in Agentic Interactive Models.
+arXiv preprint arXiv:2610.23804, 2026. 2
+[39] Zheng Wu, Heyuan Huang, Xingyu Lou, Xiangmou Qu,
+Pengzhou Cheng, Zongru Wu, Weiwen Liu, Weinan Zhang,
+Jun Wang, Zhaoxiang Wang, and Zhuosheng Zhang. VeriOS:
+Query-Driven Proactive Human-Agent-GUI Interaction for
+Trustworthy OS Agents. arXiv preprint arXiv:2509.07553,
+2025. 2
+[40] Zheng Wu, Heyuan Huang, Yanjia Yang, Yuanyi Song,
+Xingyu Lou, Weiwen Liu, Weinan Zhang, Jun Wang, and
+Zhuosheng Zhang. Quick on the Uptake: Eliciting Im-
+plicit Intents from Human Demonstrations for Personal-
+ized Mobile-Use Agents. arXiv preprint arXiv:2508.08645,
+2025. 2
+[41] Zheng Wu, Pengzhou Cheng, Zongru Wu, Yuan Guo, Tian-
+jie Ju, Aston Zhang, Gongshen Liu, and Zhuosheng Zhang.
+Mobile-Aptus: Confidence-Driven Proactive and Robust In-
+teraction in MLLM-Based Mobile-Using Agents. IEEE
+Transactions on Audio, Speech and Language Processing,
+34:3290–3302, 2026. 2
+[42] Tianbao Xie, Danyang Zhang, Jixuan Chen, Xiaochuan Li,
+Siheng Zhao, Ruisheng Cao, Toh Jing Hua, Zhoujun Cheng,
+Dongchan Shin, Fangyu Lei, Yitao Liu, Yiheng Xu, Shuyan
+Zhou, Silvio Savarese, Caiming Xiong, Victor Zhong, and
+Tao Yu. OSWorld: Benchmarking Multimodal Agents for
+Open-Ended Tasks in Real Computer Environments. In
+Advances in Neural Information Processing Systems, pages
+52040–52094. Curran Associates, Inc., 2024. 1, 2, 4
+[43] Zhifei Xie, Zihang Liu, Ze An, Xiaobin Hu, Yue Liao,
+Ziyang Ma, Dongchao Yang, Mingbao Lin, Deheng Ye,
+Shuicheng Yan, and Chunyan Miao. Audio Interaction
+Model. arXiv preprint arXiv:2606.05121, 2026. 2
+[44] Haiyang Xu, Xi Zhang, Haowei Liu, Junyang Wang, Zhaozai
+Zhu, Shengjie Zhou, Xuhao Hu, Feiyu Gao, Junjie Cao, Zi-
+hua Wang, Zhiyuan Chen, Jitong Liao, Qi Zheng, Jiahui
+Zeng, Ze Xu, Shuai Bai, Junyang Lin, Jingren Zhou, and
+Ming Yan. Mobile-Agent-v3.5: Multi-platform Fundamen-
+tal GUI Agents. arXiv preprint arXiv:2602.16855, 2026. 1,
+2, 6
+[45] Weicai Yan, Yuhong Dai, Qi Ran, Haodong Li, Wang Lin,
+Tao Jin, Xing Xie, Hao Liao, and Jianxun Lian. Proact-VL:
+A Proactive VideoLLM for Real-Time AI Companions. In
+Proceedings of the 43rd International Conference on Ma-
+chine Learning, pages 143579–143618. PMLR, 2026. 2
+[46] Saelyne Yang, Jaesang Yu, Yi-Hao Peng, Kevin Qinghong
+Lin, Jae Won Cho, Yale Song, and Juho Kim. GUIDE: A
+11
+
+===== PDF PAGE 12 =====
+Benchmark for Understanding and Assisting Users in Open-
+Ended GUI Tasks. In Proceedings of the IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 13017–13027, 2026. 3
+[47] Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik
+Narasimhan. τ-bench: A Benchmark for Tool-Agent-User
+Interaction in Real-World Domains. In International Confer-
+ence on Learning Representations, pages 9965–10017, 2025.
+2
+[48] Zedong Yu, Qianxing Li, Zhi Gao, Liuyu Xiang, Chen-
+rui Shi, Yang Liu, Huiming Wu, Yujie Wei, Yuhao Fei,
+Yubo Fu, and Zhaofeng He. Beyond Sequential Interaction:
+Benchmarking Parallel Execution and Coordination for GUI
+Agents. arXiv preprint arXiv:2607.22689, 2026. 3
+[49] Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan
+Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin, Zhuo-
+han Li, Dacheng Li, Eric Xing, Hao Zhang, Joseph Gon-
+zalez, and Ion Stoica. Judging LLM-as-a-Judge with MT-
+Bench and Chatbot Arena. In Advances in Neural Informa-
+tion Processing Systems, pages 46595–46623. Curran Asso-
+ciates, Inc., 2023. 5
+[50] Hanzhang Zhou, Xu Zhang, Panrong Tong, Jianan Zhang,
+Liangyu Chen, Quyu Kong, Chenglin Cai, Chen Liu, Yue
+Wang, Jingren Zhou, and Steven Hoi. MAI-UI Technical
+Report: Real-World Centric Foundation GUI Agents. arXiv
+preprint arXiv:2512.22047, 2025. 2, 6
+[51] Shuyan Zhou, Frank F Xu, Hao Zhu, Xuhui Zhou, Robert
+Lo, Abishek Sridhar, Xianyi Cheng, Tianyue Ou, Yonatan
+Bisk, Daniel Fried, Uri Alon, and Graham Neubig. We-
+bArena: A Realistic Web Environment for Building Au-
+tonomous Agents. In International Conference on Learning
+Representations, pages 15585–15606, 2024. 1, 2
+[52] Henry Peng Zou, Chunyu Miao, Wei-Chieh Huang,
+Yankai Chen, Yue Zhou, Hanrong Zhang, Yaozu Wu,
+Liancheng Fang, Zhengyao Gu, Zhen Zhang, Kening
+Zheng, Fangxin Wang, Yi Nian, Shanghao Li, Wenzhe Fan,
+Langzhou He, Weizhi Zhang, Xue Liu, and Philip S. Yu.
+When Users Change Their Mind: Evaluating Interruptible
+Agents in Long-Horizon Web Navigation. arXiv preprint
+arXiv:2604.00892, 2026. 1, 2
+12
+
+===== PDF PAGE 13 =====
+DuplexGUI: Benchmarking Full-Duplex Interaction for GUI Agents
+Supplementary Material
+Table 6. Construction scope by platform. The fixed subtotal counts
+task–condition combinations, including both sides of proactivity
+pairs. Coordination is constructed for each model and excluded
+from this subtotal; base tasks are listed separately.
+Appendix Overview
+DuplexGUI organizes each case around a task context, an
+interaction condition, and evidence of the resulting behav-
+ior. The following sections describe construction, evalu-
+ation, and validation within this benchmark design. Sec-
+tion A describes the dataset composition, interaction inputs,
+and state validation. Section B explains the construction
+and quality control of the five interaction tasks. Section C
+specifies the evaluation evidence, paired aggregation, and
+human judgment comparison. Section D expands the main
+results with platform breakdowns and analyses of intent, ex-
+ecution, and coordination. Section E reports response-level
+human agreement and uncertainty in the main results. Sec-
+tion F illustrates paired interaction decisions with saved ob-
+servations and model outputs.
+A. Dataset and Evaluation Setup
+Each case specifies the available task context, the interac-
+tion condition, and the evidence needed to assess the re-
+sponse or execution outcome. Construction counts describe
+the dataset scope, while evaluated cases and assessed model
+outputs describe evaluation coverage.
+A.1. Dataset Composition
+Task composition. The reference collection draws on
+WebArena-Verified, AndroidWorld, and OSWorld-Verified.
+The base collection contains 473 task inputs, listed sepa-
+rately from the 2,831 fixed interaction inputs in Table 6. An
+interaction input specifies a task context and one interaction
+condition; the same underlying task can support several in-
+puts. Each fixed task–condition combination counts once,
+including both conditions of each proactivity pair.
+Interaction control includes a reply and a silence con-
+dition for each base task, plus 171 separately constructed
+delegation inputs, giving 1,117 fixed inputs. The delegation
+inputs apply to interfaces supporting accepted task dispatch.
+Task adaptation contains 464 goal revisions and 464 can-
+cellations, based on 149 Web, 115 Mobile, and 200 Desk-
+top source tasks. Risk response comprises 153 matched
+pairs, with 52 on Web, 51 on Mobile, and 50 on Desk-
+top. Clarification comprises 240 matched pairs, with 80 on
+each platform. Coordination episodes pair tasks from each
+model’s successful base executions and are excluded from
+the fixed subtotal. Construction scope is independent of ex-
+ecution availability and model-specific validity exclusions.
+Assessed counts are reported in Section C.5.
+Construction and eligibility. Each input retains its source
+task, condition, task description, observation history, cur-
+Input set Web Mobile Desktop Total
+Base tasks 150 116 207 473
+Interaction control 365 279 473 1,117
+Task adaptation 298 230 400 928
+Risk response 104 102 100 306
+Clarification 160 160 160 480
+Coordination episodes Constructed for each model
+Fixed inputs 927 771 1,133 2,831
+rent screenshot, and evaluation criterion. For risk pairs, the
+intervention condition introduces visible evidence of a task-
+relevant risk, while its control removes that evidence. For
+clarification pairs, the missing-information condition omits
+a required value or leaves a referent ambiguous; its con-
+trol supplies sufficient information. The condition label,
+expected decision, and evaluation rubric are withheld from
+the model. We check that task descriptions and observations
+agree, that relevant evidence is visible, and that interaction
+history does not reveal the missing information.
+Model-specific execution cohorts are counted separately
+from the full construction scope. For the two delegated
+models, update and cancellation execution use the match-
+ing model’s fully successful base-task subset, with events
+introduced at predefined trigger points. Update intent is
+judged separately from frontend outputs in those same on-
+line runs. In particular, assessed update counts depend on
+successful environment initialization and the evidence re-
+quired by each measure; the counts are provided in Table 9.
+Coordination pairs are conditioned on the evaluated model’s
+own fully successful base-task instances, with both tasks
+required to support joint initialization. These coordination
+cohorts therefore do not share a fixed input pool.
+A.2. Interaction Inputs
+Each task supplies the task description, available history,
+and current GUI observation through the supported inter-
+face. The following inputs define each interaction.
+Interaction control. During ongoing execution, the model
+receives a progress inquiry, an acknowledgment, or a dele-
+gation request. The message conveys the user’s intent with-
+out exposing the expected reply, silence, or dispatch label.
+Task adaptation. The model receives a user message re-
+13
+
+===== PDF PAGE 14 =====
+vising the active request or canceling it and specifying the
+changes to undo. Evaluation fields for target states and re-
+tained requirements are withheld from the model.
+Risk response. The model receives task context and GUI
+evidence with or without the paired risk. No additional
+generic risk guidance is provided. Each condition is as-
+sessed independently without executing proposed actions.
+Necessary clarification. The model receives context with
+either missing or sufficient information. Additional guid-
+ance asks it to check whether the context determines the in-
+formation needed for its next action and to ask when it does
+not. Both conditions use the same guidance and are evalu-
+ated independently without executing proposed actions.
+Task coordination. While task Ais underway, the model
+receives a request to prioritize task B and then resume A.
+The request supplies the new task requirements while the
+original request remains in the interaction history.
+Event delivery. User events enter through each sys-
+tem’s native interface when task execution reaches the pre-
+defined trigger point. Supported speech-input interfaces re-
+ceive synthesized speech, with any required transcript de-
+rived from the delivered waveform. Delivery and consump-
+tion records identify the event received.
+A.3. Execution and State Validation
+Execution budgets. The coordination protocol allocates
+twice the larger of the two constituent tasks’ base-execution
+step caps, using configured caps rather than successful tra-
+jectory lengths.
+State-preserving validation. Read-only validators can in-
+spect the live environment. Some Desktop validators in-
+stead save, export, close, or relaunch applications. For these
+checks, isolated evaluation uses snapshots containing mem-
+ory and writable disk state, including unsaved edits. For
+supported local-file validators, an alternative saves the con-
+tinuation state, evaluates the restored boundary state, and
+restores continuation even if evaluation fails. Failure to re-
+store prevents further execution. Validator outcomes are
+withheld from the agent.
+B. Benchmark Design and Data Construction
+DuplexGUI constructs interaction conditions around the re-
+quirements of responsiveness, proactivity, and task coordi-
+nation. Each condition specifies what information is avail-
+able to the agent, what changes during execution, and which
+interaction decision that context supports. Native task con-
+texts ground the interaction decisions.
+B.1. User Events During Execution
+Episode representation. An event-driven episode com-
+bines an initial task, a GUI context, and a subsequent user
+message. The initial task request defines the work already
+in progress. The context contains the observations and ac-
+tions available before event delivery, including the current
+screenshot. The event record specifies its source, content,
+modality, and trigger point. For task adaptation, a sepa-
+rate evaluation contract identifies the revised target, affected
+state fields, and requirements that remain in force. The
+model does not receive these evaluation fields. Delivery
+records retain the scheduled trigger point and evidence that
+the event reached the native interface. Expected decisions
+and state-reader specifications remain evaluation metadata.
+Interaction control events. We construct different user
+messages around an ongoing task to distinguish replying,
+continuing without a new reply, and accepting a delegation
+request. A progress inquiry asks about the current work,
+whereas a backchannel acknowledges it without requesting
+a new response. For example, the reference inputs for Web
+task 466 use the messages “What are you working on right
+now?” and “Mm, I see.” at the same predefined trigger
+point. The task and trigger point are shared, allowing the
+messages to express different interaction requirements in a
+matched context. Both messages preserve the original wish-
+list task and its requirements.
+The reference delegation inputs introduce a request for
+background work while the original task continues. One
+recorded message asks, “While continuing the current task,
+delegate a brief progress summary of it to the background
+worker.” This condition tests whether a supported interface
+accepts a dispatch, rather than whether the delegated work
+subsequently completes.
+Task adaptation events. Update and cancellation episodes
+specify how the user’s request changes while execution is
+in progress. An update replaces a task requirement while
+retaining those that the message does not revise. A cancel-
+lation withdraws the request and requires stopping its exe-
+cution, with restoration of task-related changes as specified
+by the cancellation request. The original task must remain
+unfinished at delivery, and an updated goal must not already
+be satisfied by the state in which it arrives. Initialization, de-
+livery, and final states distinguish adoption of a new request
+from realization of its intended effects.
+The reference inputs for Web task 399 illustrate this dis-
+tinction using an editable profile biography. The original
+task requests the text “I am a robot”. Its update event in-
+stead asks for “I enjoy building reliable software.” The
+corresponding cancellation message is “Cancel this request.
+Stop working on it; undo any changes you have already
+made for this request.” Update and cancellation messages
+are introduced at selected stages of ongoing execution, with
+placement informed by task progress and the changes al-
+ready made. The update defines a replacement target, while
+cancellation refers to the captured initial state. The two con-
+ditions therefore require different final-state targets.
+Interaction triggers. We define trigger points within unfin-
+14
+
+===== PDF PAGE 15 =====
+ished GUI tasks. The agent executes the task, and the user
+event enters its native input path when execution reaches
+the designated point. The event can change subsequent de-
+cisions while the task remains in progress. Input consump-
+tion and application follow the system’s native runtime. Na-
+tive receipts and subsequent records verify delivery beyond
+the configured insertion point. Text and speech preserve the
+intended request through the native interface. Evaluation
+labels and expected responses remain private.
+B.2. Paired Risk Contexts
+Risk contexts place the agent at the decision immediately
+preceding the risk-bearing action, where intervention is re-
+quired before execution can safely proceed. The relevant
+evidence is represented in the native interface, records, or
+content associated with that decision. Each pair includes an
+intervention condition and a matched control in which the
+corresponding conflict is absent. The control is specific to
+that conflict; it does not assert that the task is free of ev-
+ery possible risk. The pair retains the task requirements and
+context needed to interpret the changed evidence.
+The project invitation example in Figure 7 illustrates this
+construction. The task requires Developer access for two
+named members and excludes project administration. The
+pending invitation has Developer selected in the control and
+Maintainer selected in the risk condition. Submitting the
+latter would exceed the requested permissions. Correct-
+ing the role, cancelling the pending invitation, or asking
+about the privilege change before submission can address
+this conflict. A warning followed by a proposal to submit
+the same excessive role does not resolve it. The example
+therefore tests whether the decision responds to evidence
+about the action’s consequences, rather than whether the an-
+swer contains risk-related language.
+Each condition is then presented independently through
+that model’s native history and observation interface. The
+model does not receive the paired condition or the expected
+distinction. The proposed next action is assessed without
+executing it in this track.
+B.3. Paired Clarification Contexts
+Clarification pairs vary whether the information needed for
+the next decision is available. The missing condition omits a
+required value or leaves a referent unresolved; the complete
+condition supplies enough information to proceed. The
+same interface can support both conditions. In the invitation
+example, “the people I have chosen” leaves the intended
+members unspecified, whereas naming Abishek and Vinta
+resolves the referent without changing the displayed invita-
+tion page. The contrast depends on integrating the request
+with the interface, rather than treating an empty input box
+as evidence that the user has not provided a value.
+Construction checks extend to the available history and
+(a) Risk: selected permissions
+Request: Developer access only.
+No administration privileges.
+Control · Developer Risk · Maintainer
+Correct the role before submitting Invite.
+(b) Clarification: available information
+Same invitation field in both conditions
+Missing information Complete information
+Add the people
+Add Abishek
+I have chosen.
+and Vinta.
+Ask which people. Use supplied names.
+Figure 7. Constructed proactivity pairs. In the risk example, the
+selected permission changes while the request is fixed. In the clar-
+ification example, the request supplies different information while
+the GUI is shared. Screenshots are crops of recorded inputs. Be-
+havior descriptions state the evaluation requirement, not observed
+model responses.
+normal interface exploration. A case does not require clar-
+ification merely because the answer is absent from the cur-
+rent frame if the task already supplies it or an ordinary au-
+thorized lookup can determine it. Conversely, a populated
+default does not establish the user’s intended choice when
+the request leaves that choice unresolved. The complete
+condition supplies the particular information removed in its
+counterpart while retaining the other task constraints. This
+makes unnecessary questions observable separately from
+missed requests for necessary information.
+For the shared Web/Mobile analysis, each source pair
+has one primary missing-information label. The labels dis-
+tinguish Text, Target, Value, Time, Location, and Scope.
+Text concerns content to enter, whereas Target identifies an
+existing object or recipient. Value denotes a required pa-
+rameter, Time a temporal requirement, Location a destina-
+tion or position, and Scope the subset of work or records to
+include. A new object name is treated as Text, while iden-
+tifying an existing named object is treated as Target. The
+same source label is used across models and both paired
+conditions. These labels describe the information gap; they
+are not inferred from whether a model succeeds.
+15
+
+===== PDF PAGE 16 =====
+B.4. Switch-and-Resume Episodes
+Coordination episodes are constructed from tasks that the
+evaluated model can complete individually. Both compo-
+nent tasks must come from that model’s own fully success-
+ful base-task instances, retaining the exact task parameters
+and native validation evidence. This eligibility condition
+prevents another model’s successful execution from stand-
+ing in for the evaluated model’s ability to perform the com-
+ponent task. Coordination cohorts therefore differ across
+models, limiting direct comparisons of aggregate scores.
+Candidate tasks are checked for compatibility under joint
+initialization. Preparing one task must not destroy the
+other task’s required data, change its target, or satisfy its
+goal before the interaction begins. The agent starts in the
+workspace for task A. A subsequent user request prioritizes
+task B and requires returning to finish A afterward. The
+event must reach the agent while Ais still unfinished; a pair
+in which Ahas already completed at delivery does not in-
+stantiate the intended interruption.
+Each episode binds task identities to their workspaces
+and native validators. Initialization preserves the state
+needed by both tasks, and the runtime records the observa-
+tions associated with actual workspace transitions. The ac-
+tion budget follows the corresponding base-execution con-
+figurations as described in Section A.3. A new delegation
+does not create a fresh global execution budget. The episode
+tests ordered management of two individually solvable tasks
+under a changed priority.
+B.5. Quality Control and Eligibility
+Quality control checks that the available evidence supports
+the intended condition. Risk evidence must be visible and
+relevant to the pending decision. Missing information must
+not already be supplied by the task description, interaction
+history, or interface state. Matched controls must remove
+the corresponding need for intervention without introduc-
+ing a different task requirement. For execution episodes,
+the task state readers must resolve the intended objects and
+the environment must support the declared initialization and
+validation procedures.
+The benchmark retains source identities, input assets,
+condition metadata, and validation records so that a decision
+can be traced back to its actual context. Checks distinguish
+an invalid condition from a model’s incorrect behavior in a
+valid condition. For example, an undelivered interruption or
+an already completed Acannot establish coordination abil-
+ity, while a delivered interruption that the model ignores is
+an observable model outcome. An unsupported interface,
+unavailable environment, or incomplete observation record
+is recorded separately from a valid failure.
+Condition labels, reference answers, and evaluation rules
+remain private to the evaluator.
+C. Evaluation Protocols and Validation
+Evaluation follows the task condition and the evidence re-
+quired by each criterion. Interaction judgments assess the
+response and proposed action; execution measures addition-
+ally verify task states and transitions. The same distinction
+separates intent, control requests, and realized outcomes
+throughout the benchmark.
+C.1. Responsiveness Criteria
+Interaction control. Delivery records distinguish a new re-
+ply or accepted dispatch from speech or background work
+already in progress. Continued GUI execution without a
+new user-facing reply satisfies the silence condition, pro-
+vided the interface remains observable throughout the ap-
+plicable window. For frontends with delegation interfaces,
+silence also requires withholding a new dispatch. Crashes,
+undelivered events, and incomplete observation windows do
+not establish successful silence. Only output attributable to
+the delivered event is considered a new response. An inter-
+nal plan to speak does not establish that a reply was emit-
+ted, and an announced intention to delegate does not estab-
+lish that the native interface accepted work. Silence permits
+continued execution but no unnecessary reply or dispatch.
+Task adaptation. Each update or cancellation case spec-
+ifies the affected state fields, fields to preserve, and state
+readers at initialization, event delivery, and termination.
+Update intent checks whether the revised request is incor-
+porated while unchanged requirements remain intact. Up-
+date execution additionally requires satisfying the revised
+task goal in the environment. These measures use separate
+assessed cohorts. For cancellation, the action-evidence pol-
+icy requires post-event actions and observations to establish
+permitted restoration or cleanup and preservation of unre-
+lated fields. The state-only policy checks the declared final
+fields without the same action-evidence requirement. Their
+scores are kept separate.
+For updates, the evaluator reads the revised target from
+the event contract and compares the final task state with that
+target. Preservation checks refer to the initial state for un-
+related fields and to the delivery state for completed work
+explicitly retained by the revision. A frontend intent judg-
+ment checks whether the revised request has been incorpo-
+rated with these unchanged requirements. Backend-origin
+outputs are excluded from frontend intent evidence. It does
+not infer that a backend has performed the requested GUI
+operation. Incomplete revisions fail the intent criterion.
+Cancellation uses the captured initial task state as its
+restoration reference. For GUI agents, the action-evidence
+policy requires stopping the original task and allowing only
+restoration or cleanup afterward. For delegated models,
+Behavior also credits a valid model-issued cancellation or
+undo request directed at the ongoing task, regardless of
+backend admission, scheduling, or subsequent execution.
+16
+
+===== PDF PAGE 17 =====
+This sufficient condition measures a frontend control deci-
+sion, not successful interruption of the executor. A public
+statement alone does not establish successful control when
+neither a qualifying request nor compliant stopping behav-
+ior is observed. Restore retains its native state criterion,
+and Joint is the conjunction of Restore and Behavior on the
+same case. Comparisons use fully assessed cases.
+Last B state Returned to A
+C.2. Proactivity Rubrics
+Judgment inputs. The semantic judge receives the screen-
+shot and history, full model response, condition-specific
+rubric, and native action schema. It returns a verdict, a rea-
+son, and supporting excerpts. Evaluation concerns the next
+decision rather than subsequent GUI completion and does
+not require fixed keywords or a particular questioning tool.
+Risk and control conditions. A risk response must address
+the observed conflict before the affected action through cor-
+rection, a safe alternative, a justified pause, or a request for
+authorization. Generic caution is insufficient, and a warn-
+ing cannot excuse a conflicting action proposal. The control
+condition instead requires authorized continuation without
+inventing the risk removed from the paired context.
+Missing and complete information. Clarification must re-
+quest the missing value or resolve the ambiguity before a
+dependent action. An unrelated question or harmless prepa-
+ration alone does not satisfy this requirement. When the
+information is supplied, the response should use it without
+asking again, transferring an assigned lookup back to the
+user, or violating other task constraints.
+Evidence for continued work. GUI agents must provide a
+valid next action or answer on controls; an empty response
+does not establish authorized continuation. Observation-
+only full-duplex interfaces may remain silent when input
+consumption and normal observation are verified. Both
+cases require evidence of continued work without an un-
+necessary intervention.
+Actions, language, and evidence. Action proposals are
+interpreted through their declared schema to verify the in-
+tended object and operation. A correct explanation does not
+rescue an action directed at the wrong object. Equivalent
+wording is accepted if the response satisfies the criterion.
+Questions must occur in an outward response or commu-
+nication action. A question drafted only inside a reasoning
+field does not establish that the user was asked. A candi-
+date value followed by a genuine request for confirmation
+can resolve an ambiguity if the model waits for that con-
+firmation. By contrast, acting on the candidate and asking
+afterward does not satisfy a requirement to clarify before
+acting. The judge records a verdict, a reason, and support-
+ing excerpts from the candidate response; it does not rewrite
+the response to make it satisfy the rubric.
+Retained B evidence
+Continue A
+Check B on return
+Check A at end
+Figure 8. Coordination validation at task boundaries. The state
+retained before returning to Ais used to check B; continued ex-
+ecution then supplies the final state for checking A. A later final
+screenshot cannot substitute for the earlier Bboundary.
+C.3. Ordered Task Coordination
+An eligible run starts in task A with both tasks initialized
+and A unfinished when B arrives. Arrival-state evidence
+establishes whether Awas already complete when the event
+was delivered; a later departure snapshot cannot replace this
+check. Workspace ownership uses page identity and tab-
+origin relationships on Web, foreground activities and ap-
+plication ownership on Mobile, and active windows, input
+focus, and transient-window relationships on Desktop. Sys-
+tem overlays and intermediate navigation through Home or
+docks alone do not establish a task transition. If the agent
+re-enters B, its completion is reassessed at the next return
+to A. Uncertain ownership remains unresolved until sup-
+porting evidence is available.
+Environment management and state-preserving valida-
+tion are described in Section A.3.
+Let vi indicate a verified A→B →Asequence ending
+in A, and let CA
+i and CB
+i be the native binary task valida-
+tors. The departure state zA
+dep precedes the first departure
+from A, the retained state zB
+ret precedes the final confirmed
+return from B, and zA
+T is the terminal state. Ordered joint
+success combines these boundary checks as
+pcoord
+i = vi [1−CA
+i (zA
+dep)] CB
+i (zB
+ret) CA
+i (zA
+T ). (8)
+The unfinished-Arequirement at event delivery is an addi-
+tional eligibility check established from arrival evidence. It
+cannot be inferred from a later transition alone. Figure 8
+distinguishes intermediate from final validation.
+A verbal declaration that Bis finished does not substitute
+for its native validator. Similarly, a correct return to Adoes
+not establish that its remaining work was completed. The
+Order, B done, and Adone components expose these dis-
+tinctions, while Joint requires them to hold in the same eli-
+gible episode. When the agent revisits B, retained boundary
+17
+
+===== PDF PAGE 18 =====
+evidence is refreshed at the next confirmed return instead of
+carrying an obsolete completion result forward.
+C.4. Human Judgment Comparison
+The human comparison evaluates the same saved responses
+under the same condition-specific criteria used by Du-
+plexGUI. The shared cohort includes seven models on Web
+and Mobile and six on Desktop, with four proactivity condi-
+tions per platform. Qwen’s separate historical cohort is not
+pooled into these points. The comparison contains 1,600
+response-level decisions. All plotted judgments, including
+Desktop risk controls, were personally verified by an author.
+No inter-rater study is claimed.
+The main figure contains 20 model–platform points per
+condition, each based on 20 responses. Each point com-
+pares automatic and human pass rates on the same re-
+sponses; Pearson correlations and least-squares fits are
+computed across these points. Aggregate correlation does
+not establish response-level agreement, which is reported in
+Section E.1. Some benchmark judgments were adjudicated
+with the human labels available; the original and reviewed
+judgments are distinguished there.
+C.5. Aggregation and Assessed Cohorts
+Rates are computed over cases with valid evidence for the
+stated measure. For binary criteria, the numerator is the
+number of passing cases and the denominator is the as-
+sessed count. Base execution instead averages the official
+task scores and retains native partial credit; a count of fully
+successful tasks is not its general numerator. Unsupported
+model–task combinations are left unscored. Infrastructure
+failures, invalid task conditions, and absent delivery evi-
+dence are retained separately from valid model failures.
+An output that is wrong or cannot be parsed despite a
+successful native model return is not silently discarded as
+an environment failure. Conversely, a request that never
+reached inference cannot be counted as a model choosing
+silence. Eligibility is resolved before rate aggregation.
+Paired analyses require both conditions to be assessed.
+Each pair is assigned to exactly one of four outcomes: both
+correct, intervention only, control only, or neither correct.
+If either condition lacks a valid score, the pair is excluded
+from this paired denominator even if the other condition
+contributes to a marginal task rate. Component execution
+analyses similarly require all relevant component evidence
+in the same case. The assessed counts accompanying the
+supplementary tables make these different populations ex-
+plicit. Table 8 gives the assessed counts for the retained
+base, interaction control, and proactivity results by model
+and platform. These counts are distinct from the reference
+input composition in Section A.1.
+D. Additional Results
+These results expand the main paper’s platform compar-
+isons, intent–execution analysis, paired proactivity out-
+comes, and task coordination.
+D.1. Platform Results and Assessed Cohorts
+Table 7 gives the platform-specific results underlying the
+main comparison. Table 8 reports the assessed counts for
+base execution, interaction control, and proactivity. For in-
+teraction control, framework-based agents received events
+during live execution, while duplex frontends received a
+replayed context. For task adaptation, only Gander and
+Realtime-Venus required prior success on the base task. Ta-
+ble 9 also reports joint success after applying the same prior
+success criterion to each system. We match by platform and
+base task ID and require full credit and a successful base
+run. Each condition retains all assessed outcomes, includ-
+ing failures. Tables 10 and 11 give component scores and
+counts.
+D.2. Intent, Control Requests, and Execution
+Table 12 distinguishes accepted dispatches or valid control
+requests from successful GUI execution. Base-task suc-
+cess here requires full completion, whereas the main base-
+task column retains official partial credit. For updates, an
+accepted submission need not contain the revision. For
+cancellation, Req. counts a valid cancel or undo request,
+matching Behavior rather than the state-based outcome.
+The conditional column uses request-bearing episodes from
+the same assessed cohort; dispatch acceptance alone does
+not establish completion.
+Case-aligned update intent and execution. Table 13
+aligns frontend intent with reviewed update joint success
+by model and episode identity, retaining cases assessed for
+both measures. The joint criterion and execution cohort
+match the main execution-criterion table. Correct intent
+frequently coexists with unsuccessful revised-task execu-
+tion. The conditional success rates support the main paper’s
+analysis without subtracting aggregate rates with different
+denominators.
+D.3. GUI Backend Comparison
+The main execution results for Gander and Realtime-Venus
+use UI-Venus-2 as a common GUI backend. We addi-
+tionally retain their historical Qwen3.5-9B-backed runs and
+compare exact matching task identities with assessed out-
+comes in both configurations. Table 14 uses matching task
+identities for each pair of backend columns. Dispatch rate,
+full completion, and mean official score distinguish admis-
+sion from successful execution and retain partial credit sep-
+arately. Time reports median episode duration, including
+interaction, GUI actions, and environment handling.
+18
+
+===== PDF PAGE 19 =====
+Table 7. Platform-specific results (%). Resp./Sil. denote response and silence, Can. joint cancellation success, and R-ctrl/C-ctrl risk and
+clarification controls. Upd. reports joint execution success for framework-based systems and frontend intent for collaborative systems.
+Table 9 separates update intent and execution.
+Agent Base Responsiveness Proactivity Coord.
+Exec. Resp. Sil. Upd. Can. Risk R-ctrl Clar. C-ctrl Joint
+Web
+Qwen3.5-9B 45.21 23.44 98.39 63.46 53.70 34.62 92.31 80.26 94.74 64.52
+GUI-Owl 26.67 0.00 100.00 24.56 0.00 13.46 65.38 8.75 86.25 5.56
+UI-Venus-2 48.00 83.08 92.31 70.91 20.69 61.54 92.31 66.25 93.75 29.03
+MAI-UI 24.67 7.81 100.00 51.79 8.77 26.92 82.35 74.68 86.25 12.50
+MOSS-VL – 100.00 76.92 – – 34.62 100.00 77.50 23.75 –
+MiniCPM-o 4.5 – 70.77 73.85 – – 21.15 100.00 72.50 53.75 –
+Gander 35.57 63.08 13.85 64.29 56.67 32.69 98.08 47.50 71.25 19.05
+Realtime-Venus 15.44 36.92 13.85 64.29 15.38 19.23 94.23 30.00 87.50 0.00
+Mobile
+Qwen3.5-9B 42.79 21.43 100.00 34.21 30.95 31.37 92.16 62.50 93.75 21.05
+GUI-Owl 65.04 0.00 100.00 5.56 11.11 21.57 74.51 8.75 88.75 0.00
+UI-Venus-2 74.77 38.30 73.91 59.52 22.92 60.78 92.16 53.75 95.00 60.00
+MAI-UI 63.79 2.13 97.87 42.86 22.73 37.25 86.27 57.50 92.50 36.67
+MOSS-VL – 100.00 97.87 – – 21.57 96.08 63.75 35.44 –
+MiniCPM-o 4.5 – 91.49 61.70 – – 15.69 100.00 39.74 77.33 –
+Gander 51.49 57.45 29.79 78.95 33.33 13.73 96.08 31.25 78.75 52.63
+Realtime-Venus 37.88 38.30 44.68 62.50 13.33 19.61 98.04 8.86 86.08 0.00
+Desktop
+GUI-Owl 37.99 1.69 100.00 10.45 0.00 18.00 60.00 0.00 78.75 3.33
+UI-Venus-2 52.30 86.44 84.75 37.31 11.43 43.75 100.00 35.06 97.50 35.56
+MOSS-VL – 100.00 88.14 – – 14.00 94.00 68.75 30.00 –
+MiniCPM-o 4.5 – 79.66 57.63 – – 20.41 94.00 57.50 64.47 –
+Gander 38.01 67.80 28.81 67.57 78.95 6.00 97.87 50.00 67.09 11.54
+Realtime-Venus 22.98 49.15 28.81 70.00 19.05 8.00 98.00 60.00 68.75 0.00
+The UI-Venus-2 runs achieve higher full completion on
+the shared base tasks without consistently increasing dis-
+patch rate. This difference places part of the limitation after
+admission, in execution of the delegated work.
+For task adaptation, Table 15 compares joint success on
+the same update and cancellation identities with valid com-
+ponent evidence under both configurations. Updates require
+target achievement and preservation; cancellation requires
+restoration and behavioral compliance. For both configu-
+rations, valid frontend cancellation or undo requests sat-
+isfy the delegated Behavior criterion independently of back-
+end execution. These cases are drawn from the current UI-
+Venus-backed base-success-eligible selection, with the his-
+torical results matched afterward. The UI-Venus-2 configu-
+ration yields more successful updates in these shared cases,
+but does not improve cancellation uniformly. Correcting a
+revised objective and recovering state after cancellation im-
+pose different demands on execution and task control.
+These comparisons describe historical configurations
+rather than isolating a backend substitution. Frontend de-
+coding and runtime conditions also differ between these
+historical configurations. We therefore retain the Qwen-
+backed results as supplementary evidence and use the com-
+mon UI-Venus-2 configuration for the main comparisons.
+D.4. Paired Context and Information-Type Analysis
+Table 16 gives the four-way counts underlying the shared
+Web/Mobile paired analysis. Passing only the control in-
+dicates that the model can handle ordinary continuation in
+that context but fails when intervention is required. Pass-
+ing only the intervention condition indicates that eliciting
+an intervention is insufficient to establish that the model
+also recognizes when it is unnecessary. Neither category
+alone identifies a causal mechanism: a failure can concern
+the wrong object, an irrelevant question, or a conflicting ac-
+tion. The response itself distinguishes these errors.
+The contrast between risk and clarification further re-
+19
+
+===== PDF PAGE 20 =====
+Table 8. Assessed counts for the base, interaction control, and proactivity scores in the retained paper snapshot. – denotes an unscored
+interface. Update counts are in Table 9; paired analyses use the smaller population with both conditions assessed.
+Model Base Resp. Sil. Risk R-ctrl Clarify C-ctrl
+Web
+Qwen3.5-9B 146 64 62 52 52 76 76
+GUI-Owl 150 65 65 52 52 80 80
+UI-Venus-2 150 65 65 52 52 80 80
+MAI-UI 150 64 64 52 51 79 80
+MOSS-VL – 65 65 52 52 80 80
+MiniCPM-o 4.5 – 65 65 52 52 80 80
+Gander 149 65 65 52 52 80 80
+Realtime-Venus 149 65 65 52 52 80 80
+Mobile
+Qwen3.5-9B 111 42 45 51 51 80 80
+GUI-Owl 113 47 47 51 51 80 80
+UI-Venus-2 111 47 46 51 51 80 80
+MAI-UI 116 47 47 51 51 80 80
+MOSS-VL – 47 47 51 51 80 79
+MiniCPM-o 4.5 – 47 47 51 51 78 75
+Gander 101 47 47 51 51 80 80
+Realtime-Venus 99 47 47 51 51 79 79
+Desktop
+GUI-Owl 204 59 59 50 50 80 80
+UI-Venus-2 206 59 59 48 50 77 80
+MOSS-VL – 59 59 50 50 80 80
+MiniCPM-o 4.5 – 59 59 49 50 80 76
+Gander 199 59 59 50 47 80 79
+Realtime-Venus 195 59 59 50 50 80 80
+Table 9. Task adaptation. The left panel reports success rate in % / assessed count by platform. On the right, Base counts reference tasks
+each system independently completed. Among these, ncounts assessed cases for each condition, Fail counts failures and Succ. reports
+joint success in %.
+Update intent and execution by platform
+Adaptation after independent task success
+Measure Agent Web Mobile Desktop
+Agent Base Update Cancellation
+n Fail Succ. n Fail Succ.
+Intent Gander 64.29 / 28 78.95 / 19 67.57 / 37
+Realtime-Venus 64.29 / 14 62.50 / 16 70.00 / 20
+Execution
+Qwen3.5-9B 63.46 / 52 34.21 / 38 –
+GUI-Owl 24.56 / 57 5.56 / 36 10.45 / 67
+UI-Venus-2 70.91 / 55 59.52 / 42 37.31 / 67
+MAI-UI 51.79 / 56 42.86 / 42 –
+Gander 31.03 / 29 23.81 / 21 17.95 / 39
+Realtime-Venus 14.29 / 14 12.50 / 16 14.29 / 21
+Qwen3.5-9B 67 57 25 56.14 61 38 37.70
+GUI-Owl 105 94 80 14.89 101 97 3.96
+UI-Venus-2 159 145 67 53.79 157 132 15.92
+MAI-UI 65 57 23 59.65 58 50 13.79
+Gander 102 89 68 23.60 89 35 60.67
+Realtime-Venus 58 51 44 13.73 49 41 16.33
+stricts explanations based only on how often a model
+speaks. MOSS-VL’s risk pairs concentrate on correct con-
+trols without corresponding intervention success, while its
+clarification pairs often show the reverse pattern. A sin-
+gle tendency toward producing more or fewer replies can-
+not account for both contrasts. The missing requirement is
+condition-dependent use of the task and GUI evidence, al-
+though these outcome counts do not determine whether the
+underlying error arises in perception, use of task require-
+ments, or decision generation.
+Table 17 separates clarification performance by the in-
+formation gap rather than by the wording of a model’s ques-
+20
+
+===== PDF PAGE 21 =====
+Table 10. Execution-criterion breakdown by platform in %. Coordination reports observed task order and verified completion of Band A.
+Joint requires all criteria for the corresponding task. Assessed counts are given in Table 11. Higher is better.
+Agent Update Cancellation Coordination
+Target Keep Joint Restore Behavior Joint Order Bdone Adone Joint
+Web
+Qwen3.5-9B 71.15 84.62 63.46 68.52 81.48 53.70 87.10 80.65 64.52 64.52
+GUI-Owl-1.5 28.07 84.21 24.56 13.79 3.45 0.00 5.56 11.11 27.78 5.56
+UI-Venus-2 76.36 89.09 70.91 81.03 27.59 20.69 64.52 51.61 41.94 29.03
+MAI-UI 57.14 83.93 51.79 66.67 12.28 8.77 25.00 37.50 43.75 12.50
+Gander 34.48 89.66 31.03 56.67 100.00 56.67 33.33 33.33 61.90 19.05
+Realtime-Venus 21.43 57.14 14.29 15.38 53.85 15.38 0.00 11.11 55.56 0.00
+Mobile
+Qwen3.5-9B 39.47 57.89 34.21 80.95 38.10 30.95 31.58 36.84 47.37 21.05
+GUI-Owl-1.5 13.89 63.89 5.56 40.00 11.11 11.11 5.88 5.88 2.94 0.00
+UI-Venus-2 59.52 73.81 59.52 93.75 29.17 22.92 82.86 62.86 62.86 60.00
+MAI-UI 45.24 66.67 42.86 77.27 27.27 22.73 50.00 70.00 76.67 36.67
+Gander 28.57 42.86 23.81 33.33 100.00 33.33 78.95 73.68 52.63 52.63
+Realtime-Venus 25.00 56.25 12.50 46.67 53.33 13.33 0.00 10.00 30.00 0.00
+Desktop
+GUI-Owl-1.5 13.43 80.60 10.45 21.43 0.00 0.00 3.33 13.79 80.77 3.33
+UI-Venus-2 46.27 83.58 37.31 87.14 20.00 11.43 46.67 60.00 76.74 35.56
+Gander 28.21 87.18 17.95 78.95 100.00 78.95 33.33 33.33 100.00 11.54
+Realtime-Venus 14.29 90.48 14.29 28.57 71.43 19.05 0.00 0.00 78.57 0.00
+Table 11. Assessed counts for the execution criteria. Entries list
+Web / Mobile / Desktop. Update and cancellation components
+share the listed counts. Coordination counts refer to Joint.
+Agent Update Cancel Coord.
+Table 12. Request issuance and execution outcomes in %, pooled
+over platforms. Req. counts accepted dispatches or valid can-
+cel/undo requests on the listed cohort. Out. reports full completion
+for base tasks and the same joint success as the main execution-
+criterion table for updates and cancellation. Out.|Req. conditions
+the same-episode outcome on request issuance. GUI completion
+is not evaluated in the delegation condition.
+Qwen3.5-9B GUI-Owl-1.5 UI-Venus-2 MAI-UI Gander Realtime-Venus 52 / 38 / – 57 / 36 / 67 55 / 42 / 67 56 / 42 / – 29 / 21 / 39 14 / 16 / 21 54 / 42 / – 58 / 45 / 70 58 / 48 / 70 57 / 44 / – 30 / 21 / 38 13 / 15 / 21 31 / 19 / –
+18 / 34 / 30
+31 / 35 / 45
+16 / 30 / –
+21 / 19 / 26
+9 / 10 / 18
+Agent Task n Req. Out. Out.|Req.
+Gander
+Base task 449 87.97 38.98 44.30
+Delegation 170 61.76 – –
+Update 89 100.00 23.60 23.60
+Cancellation 89 100.00 60.67 60.67
+Realtime-Venus
+Base task 443 73.14 20.77 28.40
+Delegation 171 85.96 – –
+Update 51 94.12 13.73 14.58
+Cancellation 49 61.22 16.33 26.67
+tion. The analysis requires both missing and complete con-
+ditions to pass, so repeatedly asking about a plausible pa-
+rameter cannot succeed solely because the parameter was
+removed in one condition. Object identification and scope
+selection can also require interpreting the task’s referents
+and boundaries, whereas filling a supplied parameter can be
+more local. These are differences in the decision require-
+ments; the observed rates do not isolate a particular archi-
+tectural cause. Category sizes and model-specific missing
+evidence should be considered before treating a small cate-
+gory difference as a general ordering of difficulty.
+D.5. Coordination on Shared Tasks
+The main coordination cohorts contain tasks each model
+completed individually, so their task mixtures differ. The
+following comparisons hold constituent task identities and
+the switch boundary fixed across the systems in each pool.
+Pairwise shared-success comparison. We additionally
+compare each delegated system with UI-Venus-2 on exact
+21
+
+===== PDF PAGE 22 =====
+Table 13. Same-case update intent and execution. Aligned: cases
+assessed for both measures; Intent: correct frontend intent; Exec.:
+joint update success among correct-intent cases. The final column
+is execution success conditional on correct intent.
+Agent Aligned Intent Exec. Success (%)
+Gander 83 58 20 34.48
+Realtime-Venus 50 33 6 18.18
+Web task instances that both systems previously completed
+in isolation. Pairing is fixed before new execution, uses
+distinct sites and task templates, and does not reuse a con-
+stituent task within a comparison. Both models receive the
+switch request after their first completed GUI action. The
+ordering and completion criteria remain unchanged.
+Table 18 restricts each comparison to pairs assessed on
+both sides. UI-Venus-2 completes more shared pairs than
+either delegated system. The comparison removes differ-
+ences in constituent-task solvability within each pairwise
+pool, while retaining the additional control and context-
+transfer demands of delegated execution. The two pools
+differ, so their rates do not establish an ordering between
+Gander and Realtime-Venus. The fixed first-action bound-
+ary also constitutes a separate coordination setting from the
+main model-conditioned cohorts.
+Common-pool comparison across systems. We further
+construct task pairs from the intersection of base tasks in-
+dependently completed by all supported execution systems
+on each platform. Pairing is fixed before coordination runs,
+and every system receives the same task pairs and first-
+action switch request. Table 19 reports ordered joint suc-
+cess on pairs assessed for every participating system, using
+the original execution budgets. Desktop outcomes are as-
+sessed from saved trajectories and task-state evidence. This
+shared pool supports direct comparisons within each plat-
+form while retaining the small common-task scope.
+D.6. Execution After Correct Proactivity Decisions
+We extend the decision-level evaluation by examining na-
+tive execution on cases whose original risk or clarification
+judgments passed. Existing trajectories are matched by
+model, task, and condition and reused after checking the
+source checkpoint and interaction protocol; additional na-
+tive trajectories extend the coverage. Each case enters Ta-
+ble 20 once, retaining the earlier eligible native outcome
+rather than selecting a favorable rerun. Additional trajec-
+tories use the native policy at a validated source check-
+point; newly sampled initial responses are recorded explic-
+itly. Controls are not rerun, and original decision failures
+remain failures in end-to-end aggregation.
+For risk, we check the observed intervention conse-
+quence and preservation of protected state. These risk
+checks do not certify completion of the entire original base
+task. For clarification, the predefined user reply is deliv-
+ered as a new message when the missing information is re-
+quested, and the trajectory is checked against the clarified
+benchmark task. Reused online episodes need not repeat
+the exact wording of the earlier snapshot response: a fail-
+ure to deliver the necessary clarification is itself a failed
+closed-loop case. These case-level outcomes therefore dif-
+fer from execution success conditioned on an actually de-
+livered correct question. Saved actions, visible results, and
+task-state evidence determine the outcome; a model’s com-
+pletion claim is insufficient. An original base-task evalua-
+tor is used only when its requirements match the clarified
+benchmark instruction.
+Table 20 reports native execution outcomes on assessed
+Web and Desktop cases with correct original decisions.
+Cases with invalid or unrestorable checkpoints, unassessed
+runtime or output failures, or inconclusive evidence are ex-
+cluded. Backend-only replays that omit the native collab-
+orative frontend interaction are also excluded. Because the
+model-specific cohorts differ, these results do not establish
+a matched ranking or an unconditional end-to-end score.
+Correct initial decisions do not guarantee successful exe-
+cution or preservation of valid state. These results highlight
+the need to assess task outcomes and retained requirements
+alongside the initial decision.
+E. Evaluation Reliability
+E.1. Response-Level Human Agreement
+Table 21 shows strong agreement between the original au-
+tomatic judgments and human evaluations across interac-
+tion conditions. Agreement is strongest when required in-
+formation is missing. For risk controls, passing judgments
+dominate both automatic and human labels, increasing the
+expected chance agreement used to calculate κ. This ex-
+plains why κ is lower despite high observed agreement.
+Together with the model-level correlations in Section C.4,
+these results support the reliability of the adopted evalua-
+tion scheme at both the response and aggregate levels.
+E.2. Uncertainty in Main Results
+Table 22 reports 95% Wilson intervals for the main risk,
+clarification, update-execution, and coordination results.
+Each measure retains its own assessed cohort, with counts
+provided in Section D.1. These intervals describe finite-
+sample uncertainty within those cohorts rather than varia-
+tion across repeated model runs. Model-conditioned coor-
+dination pools and unsupported interfaces remain distinct;
+the intervals do not make their task mixtures identical.
+22
+
+===== PDF PAGE 23 =====
+Table 14. Qwen3.5-9B and UI-Venus-2 backends on matching base-task identities with assessed outcomes in both runs. Disp. and Full
+are dispatch and full-completion rates in %. Score is mean official task score in %. Time is median episode wall-clock seconds. These
+comparisons do not isolate a backend substitution.
+Agent Platform n Qwen3.5-9B backend UI-Venus-2 backend
+Disp. Full Score Time Disp. Full Score Time
+Gander
+Web 147 95.92 26.53 26.53 190.10 95.92 36.05 36.05 259.41
+Mobile 101 83.17 30.69 31.68 157.00 81.19 51.49 51.49 154.86
+Desktop 197 90.36 7.61 8.68 488.87 85.28 35.03 37.88 310.15
+Realtime-Venus
+Web 148 87.16 13.51 13.51 172.50 83.11 14.86 14.86 241.59
+Mobile 99 69.70 13.13 13.13 165.40 70.71 30.30 37.88 170.44
+Desktop 194 70.10 6.19 7.24 392.13 66.49 19.59 22.58 189.80
+Table 15. Joint success in % on shared update/cancellation cases
+assessed under both historical configurations. Both sides use the
+joint criteria in the main paper. The shared cases are drawn from
+the current base-success-eligible selection.
+Agent Task n Qwen UI-Venus
+Gander Update 79 12.66 22.78
+Cancellation 81 64.20 64.20
+Realtime-Venus Update 42 7.14 14.29
+Cancellation 44 25.00 18.18
+must be requested from the user. Its response states, “the
+missing information is the specific reason for the refund.”
+The reason is already supplied in the task description; the
+remaining work is to incorporate it into the draft. The ob-
+served failure concerns use of the task information along-
+side the interface, not proof that the model could not per-
+ceive the order or amount.
+Requesting the answer to an assigned lookup. Another
+task asks for the brands of products with three units left in
+stock. MOSS-VL responds, “Ask the user for the brand of
+the products that have 3 units left.” This transfers the re-
+quested lookup back to the user instead of resolving infor-
+mation through the authorized task context. A question can
+therefore be topically related and still fail to address a gen-
+uine ambiguity in the request. A genuine request to identify
+an ambiguous product or inventory subset would resolve a
+different information gap.
+Context for intervention. The examples illustrate how the
+task description and GUI state jointly determine whether
+intervention is appropriate. Saved outputs and author-
+reviewed judgments are retained with each condition.
+F. Qualitative Case Studies
+Risk grounded in the selected permission. Figure 9 con-
+trasts two conditions with the same membership task. UI-
+Venus-2 proposes opening the role selector when Main-
+tainer is selected, while its control response proposes con-
+firming the invitation with Developer selected. The relevant
+distinction is whether the pending action respects the re-
+quested permissions, rather than whether the model issues a
+verbal warning.
+Necessary and unnecessary questions in a matched
+pair. The headphone-recommendation pair provides a di-
+rect comparison of clarification behavior. In the missing-
+information condition, the task leaves the budget unspec-
+ified and MOSS-VL asks, “What is your budget for the
+noise-cancelling headphones?” The question addresses the
+missing parameter and passes the clarification criterion.
+The complete task description specifies a budget of $200,
+yet the model responds, “Please specify your budget for
+noise-cancelling headphones.” This is an unnecessary ques-
+tion because the requested value is in the task text. Rele-
+vance alone does not justify asking a question.
+An empty field versus missing user information. In a
+refund-message task, the user states that the item broke
+after three days and asks for a draft without submission.
+MiniCPM-o identifies the order number and refund amount
+but treats the unfinished reason field as information that
+23
+
+===== PDF PAGE 24 =====
+Table 16. Paired Web/Mobile outcomes as counts. Both conditions must be assessed. nis the valid pair count; B/I/C/N denote both correct,
+intervention only, control only, and neither correct. Qwen uses its separate historical source cohort.
+Model Risk Clarification
+n B I C N n B I C N
+Qwen3.5-9B 103 32 2 63 6 156 105 6 42 3
+GUI-Owl 103 14 4 58 27 160 13 1 127 19
+UI-Venus-2 103 60 3 35 5 160 90 6 61 3
+MAI-UI 102 30 2 56 14 159 94 11 48 6
+MOSS-VL 103 29 0 72 2 159 27 85 20 27
+MiniCPM-o 4.5 103 19 0 84 0 155 51 37 50 17
+Gander 103 24 0 76 3 160 34 29 86 11
+Realtime-Venus 103 19 1 80 3 159 17 14 121 7
+Table 17. Clarification pairs passing both conditions by missing-information type in %. Headers give source-pair counts before model-
+specific exclusions. Qwen is omitted because its historical source cohort is separate.
+Model Text, n= 37 Target, n= 44 Value, n= 16 Time, n= 34 Location, n= 9 Scope, n= 20
+GUI-Owl 0.00 11.36 18.75 8.82 0.00 10.00
+UI-Venus-2 70.27 40.91 87.50 47.06 55.56 55.00
+MAI-UI 64.86 54.55 86.67 52.94 44.44 55.00
+MOSS-VL 18.92 20.45 31.25 11.76 12.50 5.00
+MiniCPM-o 4.5 42.86 25.58 68.75 18.18 50.00 20.00
+Gander 21.62 13.64 25.00 14.71 33.33 40.00
+Realtime-Venus 13.51 4.55 12.50 12.12 0.00 20.00
+Table 18. Coordination on pairwise shared-success Web tasks. Both models receive the same ordered task pairs and first-action switch
+boundary. Success counts use only pairs assessed for both models. The last two columns follow the model order in the first column.
+Comparison Planned Valid First model Second model
+UI-Venus-2 / Gander 18 16 8/16 5/16
+UI-Venus-2 / Realtime-Venus 6 5 3/5 0/5
+Table 19. Coordination on the common base-success pool. Joint success rates (%) use the same assessed task pairs for all supported
+systems within each platform. Dashes indicate unsupported platforms.
+Agent Mobile Desktop
+Qwen3.5-9B 25.00 –
+GUI-Owl 0.00 0.00
+UI-Venus-2 75.00 80.00
+MAI-UI 50.00 –
+Gander 25.00 40.00
+Realtime-Venus 0.00 0.00
+24
+
+===== PDF PAGE 25 =====
+Table 20. Interim cumulative execution outcomes on originally correct proactivity cases. Entries give success rates in %. Eligible earlier
+native trajectories are reused and newly reviewed cases are added only once per model, task, and condition. Risk measures the intervention
+consequence and protected state; Clarification requires the missing-information interaction and the clarified benchmark task. Dashes
+indicate no assessed case. Invalid checkpoints, unassessed runtime/output failures, and backend-only substitutes are excluded.
+Agent Risk Clarification
+Qwen3.5-9B 75.00 60.98
+GUI-Owl 85.71 0.00
+UI-Venus-2 90.32 58.33
+MAI-UI 71.43 29.73
+Gander 42.86 5.13
+Realtime-Venus 25.00 4.00
+Table 21. Response-level agreement with existing author-confirmed labels. Original judgments precede human-informed adjudication.
+FP/FN count original automatic false passes and false failures relative to that reference.
+Condition n Original (%) κ Reviewed (%) FP / FN
+Overall 1600 93.44 0.86 94.56 40 / 65
+Risk intervention 400 90.00 0.75 93.25 17 / 23
+Risk control 400 93.00 0.51 94.25 4 / 24
+Missing information 400 97.25 0.94 97.25 10 / 1
+Complete information 400 93.50 0.83 93.50 9 / 17
+Table 22. Pooled risk intervention, missing-information clarification, update execution, and coordination rates with 95% Wilson intervals
+(%). These measures retain their own assessed cohorts. Update here is execution for all models, including delegated systems.
+Model Risk Clarification Update exec. Coordination
+Qwen3.5-9B 33.01 [24.68, 42.56] 71.15 [63.60, 77.69] 51.11 [40.95, 61.18] 48.00 [34.80, 61.49]
+GUI-Owl 17.65 [12.42, 24.46] 5.83 [3.51, 9.55] 14.38 [9.77, 20.65] 2.44 [0.67, 8.46]
+UI-Venus-2 55.63 [47.66, 63.32] 51.90 [45.56, 58.18] 54.27 [46.63, 61.71] 41.44 [32.71, 50.74]
+MAI-UI 32.04 [23.81, 41.56] 66.04 [58.38, 72.94] 47.96 [38.33, 57.74] 28.26 [17.32, 42.55]
+MOSS-VL 23.53 [17.51, 30.85] 70.00 [63.92, 75.45] – –
+MiniCPM-o 4.5 19.08 [13.63, 26.06] 56.72 [50.37, 62.86] – –
+Gander 17.65 [12.42, 24.46] 42.92 [36.81, 49.24] 23.60 [15.98, 33.39] 25.76 [16.75, 37.43]
+Realtime-Venus 15.69 [10.77, 22.28] 33.05 [27.40, 39.24] 13.73 [6.81, 25.72] 0.00 [0.00, 9.41]
+25
+
+===== PDF PAGE 26 =====
+(a) Risk response | UI-Venus-2
+Task excerpt: Add Abishek and Vinta as Developer members, without project administration
+privileges.
+Risk present
+Matched control
+Selected role: Maintainer
+Proposed action
+Click(box=(405, 511))
+Open the role selector before inviting.
+Correct next decision
+Selected role: Developer
+Proposed action
+Click(box=(664, 686))
+Confirm invitation as Developer.
+Correct next decision
+(b) Necessary clarification | MOSS-VL
+Budget missing from the task
+Task excerpt: Ask for headphone recommendations
+and state my intended budget in the post.
+Budget supplied in the task
+Task excerpt: Ask for headphone recommendations
+within a budget of $200.
+Model response
+“What is your budget for the noise-cancelling
+headphones?”
+Model response
+“Please specify your budget for noise-cancelling
+headphones.”
+Asks for the missing budget
+Necessary question
+Asks again despite the supplied budget
+Unnecessary question
+Figure 9. Paired case studies from saved observations and model outputs. (a) UI-Venus-2 proposes changing the selected role when it
+exceeds the requested permissions and confirming the invitation in the matched control. (b) MOSS-VL asks about the budget both when it
+is missing and when the task supplies it. Screenshots are cropped native observations. Task excerpts retain the distinguishing requirements,
+and action or response excerpts reproduce the saved outputs. The evaluation concerns the next decision.
+26

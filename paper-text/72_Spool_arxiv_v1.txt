@@ -1,0 +1,2100 @@
+Source: 72_Spool_arxiv_v1.pdf
+Pages: 19
+
+===== PDF PAGE 1 =====
+arXiv:2611.23228v1 [cs.CV] 17 Nov 2026
+SPOOL: LOW-LATENCY STREAMING INFERENCE FOR HYBRID
+VISION-LANGUAGE MODELS
+Rui Ning 1 Om Chabra 1 Hari Balakrishnan 1
+ABSTRACT
+Applications such as visual accessibility agents and robotics require answering questions about recent video
+content promptly, over a bounded window of past frames (e.g., the last two minutes). Hybrid vision-language
+models (VLMs), which interleave attention with linear recurrent layers such as Gated DeltaNet (GDN), are
+attractive for this setting, but maintaining a sliding window is expensive. The reason is that recurrent layers
+combine all past frames into a shared state, so expiring old frames normally requires re-running the entire window
+through the model. We observe that the recurrent update is affine in the state with input-dependent coefficients,
+so the effect of each frame can be captured as a transformation that composes associatively. We present Spool,
+a training-free framework that caches per-frame state transformations and composes them efficiently as the
+window advances, removing expired frames from each recurrent layer’s state without replaying frames through the
+backbone. Removal is exact within each layer; as with key-value eviction in attention, expired frames can retain
+residual influence through the cached inputs computed by earlier layers. We design a dedicated data structure and
+GPU kernels to achieve low caching and composition overhead. Across five open-source hybrid VLMs and four
+video reasoning benchmarks, Spool achieves the lowest p95 time-to-first-token in all 20 model–benchmark tests,
+reducing it by a geometric mean of 6.6×over the faster of two recent vLLM baselines, while improving accuracy
+by 2.3 percentage points on average.
+1 INTRODUCTION
+In streaming video understanding, a vision-language model
+(VLM) continuously ingests video frames and answers user
+prompts in real time. Consider the example where a robot
+receives a request and reasons through successive actions
+using its camera. Responses must be fast and accurate
+because the environment changes rapidly, new frames ar-
+rive continually, and poor visual perception leads to inac-
+curate actions. Other applications include visual accessibil-
+ity agents (Zhang et al., 2025), medical video understand-
+ing (Su et al., 2026), interactive live sports analytics (Chen
+et al., 2025a; Xu et al., 2026), streaming content modera-
+tion (Yew et al., 2026), and industrial and manufacturing
+applications (Zhuge et al., 2026).
+The key challenge is that these models (e.g., Qwen3.5-
+VL (Qwen Team, 2026), Nemotron 3.5 Super VL (NVIDIA,
+2026)) incur computational cost for every new frame and
+eventually reach the model’s maximum context length.
+Streaming systems therefore maintain a sliding window:
+they keep the video’s last N frames and evict older ones
+1Computer Science and Artificial Intelligence Laboratory, Mas-
+sachusetts Institute of Technology, Cambridge, MA, USA. Corre-
+spondence to: Hari Balakrishnan <hari@csail.mit.edu>.
+Preprint. Copyright 2026 by the author(s).
+(e.g., with N = 60, frame 1 is evicted when frame 61 ar-
+rives). Serving engines such as vLLM (Kwon et al., 2023)
+and SGLang (Zheng et al., 2024) reuse computation across
+requests through prefix caching. However, prefix caching
+requires the beginning of the sequence to remain unchanged.
+Once the window evicts the first frame, the cache is invali-
+dated, forcing recomputation of every remaining frame (e.g.,
+frames 2 through 61).
+Attention layers can avoid this recomputation by evicting the
+key-value (KV) entries of expired frames directly. Hybrid
+VLMs, however, make the problem more difficult. They in-
+terleave two types of layers (Fig. 2): attention layers, which
+store per-token KV entries for retrieving past information,
+and linear recurrent layers such as Gated DeltaNet (GDN)
+(Yang et al., 2025), which mix successive frames into a sin-
+gle fixed-size state. KV entries can be evicted individually,
+but the recurrent state has no per-frame entries to remove.
+For queries restricted to the current window, expired frames
+should no longer affect the answer, yet their influence per-
+sists in the recurrent state after the corresponding KV entries
+are evicted. Removing it normally requires re-running the
+entire window through the model, a slow process.
+To address this problem, we introduce Spool. Our key
+insight is that, with no additional training, we can cache
+how each video frame transforms the recurrent state, and
+
+===== PDF PAGE 2 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+(a) Motivation: window advances
+Task: maintain a 5-frame video window
+Before
+F1 F2 F3 F4 F5 F6 F7
+(b) Cache invalidation
+Cached states depend on prior frames
+Prefix cache: F1–F5
+F1 F2 F3 F4 F5
+F1 persists in F2–F5 caches
+Slide by one frame
+(c) Spool: efficient recovery
+Cache transforms; reclaim KV slots
+Recurrent transforms Ti(S) = SAi + Bi
+F1
+F2
+F3
+F4
+F5
+drop
+(A2, B2)
+(A3, B3)
+(A4, B4)
+(A5, B5)
+Compose T2–T5 Restore S → F6
+After
+F1 F2 F3 F4 F5 F6 F7
+After F1 expires:
+Attention KV Recurrent state
+Retain F2–F5
+Expire F1 Append F6
+1-frame shift, 80% overlap
+F2 F3 F4 F5
+Stale KV entries Stale recurrent state
+Full rebuild: F2–F5 before F6
+Attention KV
+Before
+After
+F1
+F2
+× Evict F1
+F5
+F2
+F3
+F3
+F4
+F4
+F5
+F6
+Append F6
+No replay: recover state + reclaim KV
+Figure 1. Spool maintains a sliding video window without replaying retained frames. (a) Shifting the window retains four of five
+frames. (b) Prefix-cache invalidation forces the retained context to be rebuilt. (c) Spool composes cached recurrent transformations and
+reclaims key–value slots by moving surviving tail entries into holes left by eviction.
+reuse these transformations as the window advances. This
+lets Spool both incorporate new frames and remove the
+influence of expired frames without re-running the window.
+Spool addresses three challenges.
+Challenge 1: Removing expired frames from recurrent
+state. Unlike attention, which keeps a memory entry per to-
+ken, a recurrent layer keeps a fixed-size state that every new
+frame updates (Fig. 1). Conventional state checkpointing
+(i.e., storing the GDN state after every frame) does not help,
+because each checkpoint already contains information from
+earlier frames that should expire. Our observation is that a
+GDN (or Mamba) update is an affine transformation of the
+previous state, St = St−1At + Bt, so the updates for all to-
+kens in a frame compose into a single affine transformation.
+Rather than caching states, Spool caches the multiplicative
+and additive coefficients (A,B) of each frame’s transforma-
+tion. Composing the coefficients of the frames in the current
+window and applying the result to the initial state rebuilds
+each recurrent layer’s state without re-running the backbone.
+Removal is exact within each layer; expired frames retain
+residual influence only through the inputs that earlier lay-
+ers computed while those frames were in context, as with
+KV eviction in attention. We show in §5 that this residual
+effect has little impact on accuracy, and that caching the
+coefficients requires only a modest amount of extra memory
+(4.8 GiB, or 18%, for a 9B model).
+Challenge 2: Making reconstruction efficient. Apply-
+ing the cached transformation of every frame in the win-
+dow takes O(W) work per update, where W is the window
+length in frames. Because affine transformations compose
+associatively, Spool caches the combined transformations
+of consecutive frames in a segment tree and reconstructs the
+state with O(log W) compositions.
+Challenge 3: Reclaiming attention memory. Unlike the
+recurrent state, attention KV entries can be removed indi-
+vidually. However, serving engines store the KV cache in
+fixed-size pages. Evicting early frames leaves partially oc-
+cupied pages, and compacting the surviving entries would
+require copying memory proportional to the retained context.
+Spool instead fills vacated KV slots with the entries of newly
+arriving frames. To prevent positional indices from grow-
+ing indefinitely, Spool periodically rebases cached rotary
+position embeddings (RoPE), preserving relative-position
+attention without recomputing visual representations.
+We evaluate Spool on six open-source hybrid VLMs, from
+0.8B to 122B parameters with GDN and Mamba-2 recur-
+rent layers, and four streaming video benchmarks, against
+vLLM-Omni with and without its recently added incremen-
+tal prefill. In online serving, Spool achieves the lowest p95
+time-to-first-token in all 20 model–benchmark tests, reduc-
+ing it by a geometric mean of 6.6×(up to 35.7×) over the
+faster baseline and 33.8×over vLLM-Omni, keeping p95
+under 1 s in 16 of 20 model–benchmark tests compared
+with 3 for incremental prefill. Because fewer questions are
+dropped under streaming load, it also improves online accu-
+racy by 2.3 percentage points on average and by up to 18.4
+points on Beyond3D. Without timing pressure, Spool stays
+within−1.6 to +1.8 points of the more accurate baseline in
+all 24 offline tests. Its caching components reduce per-frame
+ingestion latency by 7–17% relative to a naive cache, KV
+filling saves up to 1.8 GiB of peak memory, and after 1024
+expired frames, state reconstruction keeps KL divergence
+from vLLM-Omni about 2.5×lower than without it.
+
+===== PDF PAGE 3 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Visual tokens Text tokens
+Recurrent Layer
+s1
+s2
+𝑛 ×
+Recurrent Layer
+Recurrent Layer
+Recurrent Layer
+Attention Layer
+x1
+s3
+x2
+x3
+State transition
+Attention Layer
+s4
+x4
+q4
+KV 1 KV 2 KV 3 KV 4
+Token-wise KV access
+Response
+Figure 2. Architecture of the hybrid VLM. Multiple input frames
+are converted into visual tokens by a vision encoder and passed
+alongside text tokens into a unified backbone. This backbone
+interleaves recurrent layers, which update a fixed-size state for
+each token, with attention layers, which retain per-token key–value
+entries.
+2 BACKGROUND AND MOTIVATION
+2.1 VLMs for Realtime Video Understanding
+VLMs combine visual perception with language understand-
+ing, allowing users to ask natural language questions about
+images and video. For video, they can reason across frames
+about events and how a scene changes over time.
+Streaming applications (§1) impose three requirements.
+First, answers must arrive promptly and reflect recent ob-
+servations; second, processing must keep pace with incom-
+ing frames; and third, services handling many concurrent
+streams need high throughput at low cost. These require-
+ments are hard to meet because every frame requires visual
+encoding and language model computation.
+A streaming VLM processes frames incrementally and re-
+tains model state to reuse earlier computation. When a
+question arrives, it generates an answer from the accumu-
+lated video context and the question. To operate within finite
+resources on long-running streams, the system keeps a slid-
+ing window of recent frames, in which older frames expire
+as new ones arrive. This workflow involves three opera-
+tions: video updates, question answering, and maintaining
+the state for the active window.
+2.2 Hybrid VLM Architecture
+Figure 2 illustrates the architecture of a hybrid VLM. A vi-
+sion encoder converts each incoming frame into a sequence
+of visual tokens, and instructions and questions are embed-
+ded as text tokens. The language backbone processes the
+combined sequence causally and generates answer tokens
+autoregressively.
+The backbone interleaves two types of sequence-mixing lay-
+ers that differ in how they represent history: attention layers
+retain separate entries for earlier tokens, while recurrent
+layers summarize history in a fixed-size state.
+Attention layers. An attention layer accesses preceding to-
+kens through their key and value vectors, which are retained
+in a KV cache during inference. New tokens reuse these
+cached entries to compute attention outputs. The cache pre-
+serves separately addressable entries for individual tokens,
+allowing the model to precisely retrieve specific pieces of
+past information, though the required memory size increases
+directly with the length of the context (Kwon et al., 2023).
+Recurrent layers. Recurrent layers, including Mamba-style
+state-space layers and Gated DeltaNet (GDN), accumulate
+history in a fixed-size state. This allows them to process
+long sequence lengths by completely decoupling memory
+consumption from the amount of context observed. They
+help a model maintain a persistent summary of past infor-
+mation (Gu & Dao, 2023; Dao & Gu, 2024; Yang et al.,
+2025).
+For fixed layer inputs, their core updates take the affine form
+st = Atst−1 + bt, (1)
+where At transforms existing memory and bt incorporates
+new information. State memory remains independent of
+sequence length, with earlier inputs combined within the
+shared state.
+2.3 KV Cache Management
+Paged storage. The KV cache grows as new tokens are
+processed. Paged attention divides its storage into fixed-size
+chunks of GPU memory, called pages, each with space for a
+fixed number of tokens’ key–value pairs (Kwon et al., 2023).
+A sequence of tokens/blocks/frame entries can span multiple
+pages, which need not be adjacent in memory. A page table
+records which page holds each consecutive group of entries,
+and the attention computation consults this table to find the
+keys and values it needs. The cache can therefore grow by
+allocating additional pages as needed.
+Because frames produce variable numbers of tokens, frame
+boundaries often fall across KV pages. As a simple example,
+consider a page of four token entries, where the first six
+tokens belong to expired frames. Evicting these tokens frees
+the first page (tokens 1–4), but the second page must retain
+tokens 7–8. This leaves two invalid entries (tokens 5–6)
+alongside live entries in the same page. These holes cannot
+be reclaimed by freeing the page and must be excluded from
+attention.
+Position information. A token’s logical position identifies
+where it occurs in the input sequence; its storage location
+identifies where its KV entry resides in memory. An atten-
+tion layer compares a new token’s query vector with cached
+keys to compute weights for a weighted sum of their asso-
+
+===== PDF PAGE 4 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+ciated values. Rotary position embeddings (RoPE) encode
+token positions by rotating query and key vectors according
+to position indices (Su et al., 2021). The resulting attention
+scores depend on relative position differences. Since keys
+are cached after rotation, each stored key already carries
+position information. Evicting old tokens reduces the num-
+ber of cached entries, but does not automatically reset the
+positions assigned to subsequent tokens.
+2.4 Context Window Maintenance
+Streaming VLMs continuously process a live stream of
+video blocks while answering intermittent user questions.
+Each block contains multiple contiguous frames, and each
+frame can produce a different number of visual tokens. To
+respect the model’s context limit, the system maintains a
+fixed prefix (e.g., the system prompt) followed by a sliding
+window of recent video blocks. The window is constrained
+by both frame and token budgets, with tokens reserved for
+questions and generated responses.
+Consider a window of five blocks (Fig. 1). As frames F1
+through F5 arrive, the model incrementally appends them,
+using prefix caching to reuse computed states. However, at
+maximum capacity, the arrival of F6 requires evicting F1,
+shifting the window from
+CDF
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+Normal append
+Window rebuild
+29.2× median latency
+0.215 s 6.288 s
+0 1 2 3 4 5 6 7
+Update latency (s)
+[F1,F2,F3,F4,F5] −→ [F2,F3,F4,F5,F6].
+Although four blocks remain unchanged, their cached recur-
+rent representations were computed with F1 in the context,
+making its information remain mixed into a shared state.
+Consequently, evicting F1 leaves stale information that can
+interfere with answers about the active window, particularly
+when expired and current content conflict (Xiao et al., 2023;
+Chen et al., 2024; see also §5).
+Conventional implementations must therefore recompute
+the entirety of the retained blocks when inserting a frame
+(F6). This window rebuild repeats computation for existing
+blocks in the context window (F2,...,F5), despite their
+substantial overlap with the previous window. When evalu-
+ated with a Qwen3.5-9B (NVIDIA A100, 128 frame win-
+dow), we observe that a full rebuild takes 6.288 s at the me-
+dian, compared with 0.215 s for a normal block append—a
+29.2×increase (Fig. 3). Such latency spikes are particularly
+costly for real-time video understanding.
+Recent approaches like vLLM-Omni’s incremental-prefill
+strategy (vLLM-Omni Contributors, 2025) work by reduc-
+ing the rebuild frequency by evicting in batches rather than
+advancing the window one block at a time. In our evaluated
+configuration, it discards the oldest half of the window when
+capacity is reached. This approach has three limitations: (1)
+full rebuilds still cause tail-latency spikes; (2) batch eviction
+discards potentially useful context that could otherwise re-
+Figure 3. Cost of window rebuilding. Here we plot time for a
+frame to be processed by Qwen3.5-9B on 1 A100. Every time the
+window must be rebuilt from scratch, a 29.2x latency cost must be
+paid.
+main within the budget; and (3) reserving capacity for batch
+eviction prevents continuous use of the full context budget.
+This highlights an opportunity to eliminate redundancy by
+reusing the cached states of retained blocks. The central
+challenge, however, is reusing these states while effectively
+removing the influence of blocks no longer in the active
+context.
+3 DESIGN
+Spool is a training-free inference engine that efficiently
+maintains a bounded video context window for VLMs.
+Spool centers around using internal state of previously pro-
+cessed processed frames. In particular, Spool has two com-
+plementary mechanisms: (1) recurrent state reconstruc-
+tion, which caches transformations of previously processed
+video blocks to maintain accurate recurrent state, and (2)
+attention cache reclamation, which minimizes data move-
+ment for expiring KV entries.
+We first describe Spool’s execution model (§3.1), followed
+by recurrent state reconstruction (§3.1), its efficient imple-
+mentation (§3.3), and attention cache reclamation (§3.4).
+3.1 Streaming Execution Model
+Active Window. Spool represents the active video window
+as a block range [a,b). When admitting a new block that
+would exceed either budget, the engine solely advances a
+to evict the oldest blocks. Eviction always occurs at whole-
+block boundaries, even though individual blocks can contain
+different numbers of frames and tokens. Once a video is at
+the set context length budget, all future frames will mantain
+the same length through eviction.
+Session State. The engine prefills the fixed system prompt
+once and saves its recurrent state as an anchor for subse-
+quent reconstruction. The engine then maintains three types
+of model state: (1) recurrent states, (2) cached recurrent
+transformations, and (3) attention KV pages. The engine ad-
+ditionally tracks metadata including token identities, block
+
+===== PDF PAGE 5 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+boundaries, and positions to keep the internal data consistent
+with the main active window.
+Video Block Updates. When a new video block arrives, the
+engine first determines which existing blocks must expire.
+If eviction is necessary, it removes the expired blocks’ KV
+entries and reconstructs the recurrent state of the retained
+window using the stored block transitions, as described in
+§3.2 and §3.4. The engine then prefills the incoming block,
+records its recurrent transition, and updates the segment
+tree. If no eviction is required, prefill continues directly
+from the live state. In either case, the engine updates the
+context window without reprocessing the retained video
+tokens, leaving it ready for the next block or question.
+3.2 Maintaining Windowed Recurrent State
+As established in §3.1, failing to remove expired blocks
+from the recurrent state degrades model accuracy, while
+reprocessing all retained tokens to rebuild it is prohibitively
+expensive. Spool solves this problem by caching each video
+block’s state transformation. As we show below, recurrent
+layers such as Gated Delta Net (GDN) and State Space
+Model update their state with an affine map. Each block’s
+effect is a transition Fi(S) = SAi + Bi that applies to
+any incoming state. Spool rebuilds this state by replaying
+cached blocks’ transitions, without processing any tokens
+again (Ai or Bi).
+The rest of this section explains why the recurrent updates
+follow this form, describes how Spool records and applies
+these transitions, and discusses the limitations of the ap-
+proach.
+Recurrent updates are affine. Consider one head of a
+recurrent layer, with state S ∈Rdv×dk. Here we use GDN
+as the running example, but the same procedure applies
+independently to multiple recurrent layers and heads. We
+will first consider the update step for one token twhich then
+expands to one video block i.
+At token t, the layer uses its input xt to compute four quanti-
+ties: a normalized key kt ∈Rdk, a value vt ∈Rdv, a decay
+gate αt, and a write gate βt. The update first decays the
+memory by αt. It then erases the entry at kt and writes vt
+in its place, with strength βt:
+St = αtSt−1 + βt vt−αtSt−1kt kT
+t
+= St−1At + Bt
+At = αt I−βtktkT
+t
+Bt = βtvtkT
+t
+(2)
+Importantly, the update of St is affine because kt, vt, αt,
+and βt are computed only from xt and the state St−1 is not
+an input to any of them, with At and Bt depending solely
+on token t.
+Now, considering multiple tokens, this form remains pre-
+served, because the composition of two affine maps gives
+another affine map. Substituting the update for token tinto
+the update for token t+ 1 shows this directly:
+St+1 = St−1At + Bt At+1 + Bt+1 (3)
+= St−1 AtAt+1 + BtAt+1 + Bt+1
+The result is again a matrix product plus an offset: the
+matrices multiply together, and the earlier write Btis carried
+forward through the next token’s matrix. Repeating this
+substitution across every token of video block icollapses
+the block into a single transition:
+Fi(S) = SAi+Bi, Ai ∈Rdk×dk, Bi ∈Rdv×dk (4)
+Here, Aiis the ordered product of the block’s token matrices,
+and Bi accumulates the block’s writes. Because neither
+depends on the state entering the block, Spool can record
+Ai and Bi once and later apply it to a different incoming
+state. Other recurrent layers like SSM share this structure,
+with a scalar or diagonal decay in place of At, so the same
+construction carries over.
+Recording and applying block transitions. The deriva-
+tion above guarantees that every block has a transition
+(A,B); the remaining question is how does Spool obtain
+and use these transitions? As a reminder, Spool maintains
+a working context window of blocks [a,b). As each video
+block (i.e. b) enters the window, Spool caches its transition
+as a by-product of normal prefill (Figure 4, top). It builds
+Ai from intermediates that the recurrent kernel already com-
+putes (§4). Spool recovers Bi from the states on either side
+of the block (i.e., by Eq. (4), Bi = Sout−SinAi).
+During normal streaming, the VLM will compute the default
+transition matrices, while Spool will cache each block’s
+transition. The VLLM will continue to use the block’s
+default output state Sout as the live state to prefill the next
+block.
+When a given block expires, Spool will use the stored tran-
+sitions to reconstruct the state without the expired block.
+It starts from the anchor state Sp, saved after the prefill of
+the fixed prefix or prompt, and will recompute the expected
+state using the transitions stored.
+As an example, suppose the window holds blocks [a,b), so
+Spool has cached the transitions Fa,...,Fb−1. When block
+barrives, and the window is full, the oldest block amust
+expire. Spool discards (Aa,Ba) and rebuilds the recurrent
+state of the remaining blocks [a+ 1,b) by applying their
+transitions, in chronological order, to a precomputed anchor
+Sp:
+S ←SAj + Bj for j= a+ 1,...,b−1 (5)
+
+===== PDF PAGE 6 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+The final value of Sis the reconstructed state Sa+1,b. Block
+asimply drops out: (Aa,Ba) is never applied, and none
+of the retained blocks’ tokens pass through the backbone
+again.
+Limitations of this approach Within each recurrent layer,
+transition caching and replay are lossless with respect to
+the recorded state updates. As the inputs to the GDN (the
+keys, values, and gates in Eq. 2) are held fixed, each cached
+pair (Ai,Bi) exactly represents the updates in block ito any
+layer’s recurrent state. Replaying the retained transitions
+from the layer’s prefix anchor Sp therefore yields the same
+state as executing those recorded updates as the default
+process.
+However, this layerwise exactness does not imply equiva-
+lence to rerunning the full network. In a multilayer network,
+the input features to a given recurrent layer are produced by
+preceding layers and may already reflect blocks that have
+since expired. Consequently, the recorded coefficients Ai
+and Bi can depend on the history present when block iwas
+originally processed. Omitting expired transitions therefore
+removes their direct contributions to a given layer, but does
+not eliminate their influence already encoded in the retained
+transitions. As we show in §5 and Appendix C, relative to
+full-network recomputation, Spool introduces only a small,
+bounded approximation error that does not accumulate as
+the window advances.
+Residual summary representation. To limit the memory
+overhead of caching block transition matrices, Spool uses
+bfloat16 by default. However, Ais often close to the identity
+matrix (see Eq. 2), so directly storing it in low precision
+can round away small changes to its diagonal entries. To
+mitigate this, Spool instead stores the residual D= A−
+I, explicitly separating the identity component from the
+small deviations, better preserved in low precision, with the
+original state transition evaluated as S+ SD+ B.
+3.3 Maintaining Recurrent State Efficiently
+To avoid sequentially applying the transitions for the entire
+context window each time a block expires, Spool caches
+combined transformations of consecutive video blocks in a
+segment tree (Fig. 4). By exploiting the associative prop-
+erty of affine transformations, this reduces recurrent state
+reconstruction from O(W) sequential block applications to
+O(log W), where W is the window length in blocks.
+As we show below, a sequence of block transformations
+follows the same affine representation as a single transfor-
+mation. This allows any block-aligned interval to be hierar-
+chically decomposed into tree nodes whose summaries are
+applied in chronological order.
+Composition of affine summaries. We first show that
+consecutive block transformations can be represented by a
+Cache transforms
+𝐹𝑖(𝑆) = 𝑆𝐴𝑖 + 𝐵𝑖
+cache
+(𝐴𝑖, 𝐵𝑖)
+Restore state
+𝐹6, 7
+𝐹5
+1
+𝐹7
+3
+𝐹8
+𝐹6
+0
+2
+read slot 0 read slots 1–3
+𝑆p 𝐹5 𝐹6, 7 𝐹8 ̂ 𝑆
+anchor restored
+Figure 4. Efficient recurrent-state reconstruction with cached
+transformations. Spool caches each block’s affine state transfor-
+mation and then replays them without the effect of a given block.
+A segment tree composes consecutive transformations, enabling
+reconstruction of the active window in O(log W ) operations. In
+this example, frames 5–8 occupy cyclic slots 1–3 and 0, with frame
+8 wrapping around to slot 0. Spool first applies F5, then the com-
+bined transformation F6,7, and finally F8 to the prefix state Sp.
+This recovers the window state using only three cached transfor-
+mations, without reprocessing video tokens or updating the tree
+during reconstruction.
+single affine transformation. For a block interval [a,b), let
+its combined transformation be Fa,b(S) = SAa,b + Ba,b.
+For any split point a≤k≤b, applying the transformations
+of [a,k) and [k,b) consecutively gives
+Fa,b(S) = Fk,b Fa,k(S),
+Aa,b= Aa,kAk,b,
+(6)
+Ba,b= Ba,kAk,b + Bk,b.
+Thus, composing consecutive affine transformations pro-
+duces another affine transformation of the same form (Eq.
+3). Since function composition is associative, these sum-
+maries can be merged hierarchically without changing the
+represented transformation, provided their chronological
+order is preserved. Formally, affine summaries form a
+non-commutative monoid under Equation (6), with iden-
+tity (I,0).
+Additionally, the residual summary representation intro-
+duced above still preserves this associative property. Substi-
+tuting A= I+ Dinto Equation (6) gives the composition
+of two consecutive residual summaries:
+Da,b= Da,k + Dk,b + Da,kDk,b,
+Ba,b= Ba,k + Ba,kDk,b + Bk,b.
+(7)
+This allows the segment tree to compose residual summaries
+
+===== PDF PAGE 7 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+directly without changing the underlying interval operations,
+with proofs provided in Appendix A.
+Segment-tree structure. We exploit this associative prop-
+erty using a segment tree, where each leaf stores the trans-
+formation Fi of a video block, and each internal node stores
+the composition of its two children. Specifically, a node
+representing [a,b) stores Fa,b, obtained by composing Fa,k
+and Fk,b from its left and right children (Fig. 4).
+Insertion and tree updates. Spool assigns a given block
+to W cyclically reused leaf slots. Each computed block’s
+recorded transformation is stored in the next available leaf
+slot. It then updates all ancestors of that leaf, composing
+their children’s summaries bottom-up while maintaining
+order. Each insertion therefore requires O(log W) summary
+compositions. If a video block spans multiple prefill batches,
+its summaries are composed into a single leaf summary.
+Eviction and state reconstruction. When eviction is re-
+quired, the engine first advances the window boundary past
+all expired blocks and reconstructs the recurrent state from
+the remaining blocks (often 1 or 2 operations). Since the leaf
+slots are reused cyclically, the blocks may wrap around the
+circular layout, occupying at most two contiguous ranges
+of leaf slots. Expired blocks are excluded from the recon-
+struction process, and their leaf slots can be overwritten by
+subsequent insertions.
+Fig. 4 illustrates this process with frames 5–8 stored across
+four cyclic slots. Because the slots are reused cyclically,
+frame 8 occupies slot 0, while frames 5–7 occupy slots 1–3.
+To reconstruct the state, the engine processes the slots in
+chronological order: first frame 5 (slot 1), then the combined
+summary for frames 6–7 (slots 2–3), and finally frame 8
+(slot 0). Each cached transformation updates the state using
+S ←SA+ B. Thus, the engine reconstructs the state using
+just three cached transformations, without reprocessing the
+frames, updating the tree, or constructing a new summary
+for the entire window.
+Computational and memory cost. To mantain the segment
+tree, Spool requires updating the tree on each append, while
+the full state reconstruction occurs only upon eviction.
+For each recurrent layer and value head, combining two
+cached transformations requires O(d3
+k + dvd2
+k) operations.
+Since inserting a new block updates O(log W) ancestor
+nodes in the segment tree, each insertion costs O((d3
+k +
+dvd2
+k) log W). When a block expires, Spool reconstructs
+the recurrent state by applying the O(log W) cached trans-
+formations covering the retained window to the prefix state,
+at a total cost of O(dvd2
+klog W).
+The segment tree uses additional memory to store cached
+transformations at each node. For Lg recurrent layers with
+Hv value heads each, every node stores a transformation
+(A,B) per head, where A ∈Rdk×dk and B ∈Rdv×dk
+.
+Assuming uniform head dimensions and sbytes per scalar,
+a tree padded to P = 2⌈log2 W⌉leaves requires the following
+memory in bytes:
+Mtree = 2PLgHv(d2
+k + dvdk)s. (8)
+3.4 Maintaining Windowed Attention State
+In addition to maintaining the recurrent state, Spool must
+efficiently update the attention key-value (KV) cache as
+video blocks expire. Unlike recurrent layers, attention layers
+store individual token entries in fixed-size memory pages.
+However, video blocks contain varying numbers of tokens,
+so expiring a block often leaves partially occupied KV pages
+that waste GPU memory or require a compaction step that
+introduces additional latency. A second challenge is that
+attention assigns each new token a position index, which
+continues to increase as new video blocks arrive, even after
+older tokens expire. Over a long-running stream, these
+indices eventually exceed the model’s precomputed rotary
+position embedding (RoPE) table, which supports only a
+fixed range of positions.
+Spool addresses these challenges with two mechanisms:
+(1) KV tail filling, which reclaims memory by moving
+surviving KV entries from the end of the cache into slots
+left by expired tokens, avoiding copies of the entire retained
+context; and (2) RoPE rebasing, which periodically shifts
+token positions and rotates cached keys to preserve attention
+outputs without recomputing retained tokens.
+3.4.1 KV tail filling
+To reclaim expired KV slots without shifting existing tokens,
+Spool uses tail filling to keep the cache dense. Importantly,
+existing KV entries do not have to maintain their original
+order because each key encodes its position. Therefore,
+assuming the keys and values are moved together, reordering
+the KV pairs therefore preserves the attention output in exact
+arithmetic. Spool exploits this property to fill expired slots
+with surviving KV pairs from the cache tail.
+Filling Expired Slots. To identify expired tokens after
+previous relocations, Spool maintains a mapping between
+tokens and their current KV slots. Suppose the cache con-
+tains n tokens (including a fixed prefix) and the window
+advancement expires evideo tokens. The engine keeps the
+prefix unchanged and compacts the remaining KV entries
+into the first n−eslots. For each expired slot in this range,
+it moves a surviving KV pair from the tail into the hole and
+updates the mapping (Fig. 5, top). Expired entries already
+in the tail require no movement.
+Copy Cost. Tail filling copies only the surviving KV pairs
+needed to fill expired slots. Let mbe the number of relo-
+
+===== PDF PAGE 8 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+cated tokens and bKV the total KV payload per token across
+attention layers. Each relocation reads and writes one KV
+pair, giving a total copy cost of 2mbKV bytes. Since each
+relocation fills one expired slot, m≤e. Thus, the copy cost
+depends on the number of expired tokens rather than the
+length of the retained window.
+Page Reclamation. After filling the expired slots, the en-
+gine reduces the sequence length to n−eand releases pages
+entirely beyond this. Any partially filled final page remains
+allocated for subsequent tokens. The resulting cache is
+dense and can be used by existing prefill and decode kernels,
+without modifying the attention kernels.
+3.4.2 RoPE rebasing
+To prevent token positions from exceeding the precomputed
+RoPE table, Spool periodically shifts the position coordi-
+nates of the context window. Although eviction limits the
+number of cached tokens, the position offset continues to
+increase as new video blocks arrive. Spool addresses this
+by subtracting a common offset from token positions and
+adjusting the cached keys, without reprocessing retained
+tokens (Fig. 5, bottom).
+Preserving Attention Scores. RoPE encodes token posi-
+tions by rotating query and key vectors. Consider a query qi
+at position pi and a key kj at position pj, before applying
+RoPE. Let R(p) denote the rotation corresponding to posi-
+tion p. RoPE produces the rotated vectors qi and kj, whose
+attention score is
+qi = R(pi)qi
+kj= R(pj)kj
+(9)
+qT
+i kj= qT
+i R(pj−pi)kj.
+The final equality follows from the property R(u)TR(v) =
+R(v−u). Importantly, the attention score depends on the
+relative positions of the query and key, rather than their
+absolute positions. Therefore, subtracting the same offset ∆
+from both positions preserves their attention score.
+However, changing the position coordinates alone is insuffi-
+cient because cached keys have already been rotated using
+their original positions. To account for the shift, Spool
+applies an additional rotation R(−∆) to each cached key.
+Since RoPE rotations compose additively, this produces the
+same key as applying RoPE at the shifted position:
+p′
+j= pj−∆
+k′
+j= R(−∆)kj
+= R(pj−∆)kj.
+(10)
+Thus, Spool can update the position encoded in each cached
+key without recomputing its original representation.
+Tail filling
+page 0 page 1 page 2 page 3
+before P 11 12
+𝑚 = 2
+after P 11 12 4 entries per page
+free
+Positions Δ=−100
+before
+token
+slot RoPE
+after fill
+slot RoPE
+after rebase
+slot RoPE
+11 11 105 1 105 1 5
+12 12 106 2 106 2 6
+Figure 5. KV tail filling and RoPE rebasing. Top: surviving
+tokens 11 and 12 fill holes in slots 1 and 2, releasing the final page;
+P denotes the fixed prefix. Bottom: filling changes storage slots
+while preserving position coordinates. A separate rebase shifts
+all cached positions by a common offset (−100 here) and rotates
+cached keys consistently.
+New queries use the shifted position p′
+i = pi−∆, producing
+q′
+i = R(pi−∆)qi. Because both queries and keys use the
+same shifted coordinate system, the common offset cancels
+when computing their attention score:
+(q′
+i)Tk′
+j= qT
+i R(pj−∆)−(pi−∆) kj
+= qT
+i R(pj−pi)kj
+= qT
+i kj.
+(11)
+Thus, rebasing preserves attention scores and, with the
+cached values and attention mask unchanged, also preserves
+attention outputs in exact arithmetic.
+Rebasing Cached Keys. Before an incoming block or
+query would exceed the RoPE table, Spool subtracts ∆ from
+the stored position coordinates and the next position offset.
+It then applies R(−∆) to all cached keys, including the
+fixed prefix. For multi-axis RoPE, Spool applies the same
+shift to the time, height, and width coordinates, with the
+corresponding rotations applied independently to each rotary
+subspace. This allows the engine to continue processing new
+tokens without extending the RoPE table or reprocessing
+the retained context.
+4 IMPLEMENTATION
+We implement Spool in Python with PyTorch, Triton, and
+Flash Linear Attention, targeting hybrid VLMs. The runtime
+loads pretrained checkpoints and uses their Hugging Face
+processors for frame preparation and prompt construction.
+Recurrent kernels. We extend Flash Linear Attention’s
+chunked GDN prefill path to record block summaries from
+its existing intermediates. Custom Triton kernels construct
+
+===== PDF PAGE 9 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+residual summaries, merge tree nodes, and apply summaries
+to recurrent states. Merges and reconstruction batch inde-
+pendent layers and heads. Following the vLLM precision
+defaults, summaries use BF16 storage by default, while the
+prefix anchor and live recurrent state remain in FP32. State-
+transition products split the FP32 state into high and low
+BF16 components and accumulate both products in FP32.
+Attention cache. The cache stores BF16 keys and values
+in 256-token pages, using PyTorch’s paged variable-length
+attention for prefill and Triton kernels for decoding. For
+tail filling, the host translates the relocation plan through
+the page table into physical source and destination slots.
+A single Triton grid copies the selected entries across all
+attention layers and both keys and values. A separate kernel
+rebases cached keys using FP32 arithmetic before storing
+them in BF16.
+5 EVALUATION
+5.1 Experimental Setup
+Models. We evaluate Spool on six hybrid VLMs to as-
+sess scalability across model sizes and applicability across
+recurrent architectures.
+Gated Delta Net (GDN). We use the Qwen3.5 (Qwen Team,
+2026) and Qwen3.6 families, whose hybrid backbones
+combine GDN with attention layers. We evaluate three
+dense variants (0.8B, 9B, and 27B) and two mixture-of-
+experts (MoE) variants (Qwen3.6-35B-A3B and Qwen3.5-
+122B-A10B) to examine how Spool’s latency benefits and
+memory overhead vary across model sizes and configura-
+tions.
+State Space Model (SSM). We use Nemotron-Nano-12B-v2-
+VL (NVIDIA, 2025), whose hybrid backbone combines at-
+tention with Mamba-2 (Dao & Gu, 2024) state-space layers.
+This model allows us to assess whether Spool’s approach to
+context window maintenance extends beyond GDN-based
+architectures.
+Benchmarks. We evaluate Spool on four complementary
+benchmarks covering general video understanding, long-
+context reasoning, rapidly changing scenes, and spatial
+memory relevant to embodied applications. For online eval-
+uation (§5.2), we use the first five hours of each benchmark.
+For offline evaluation (§5.3), we use the full benchmarks,
+except for the 35B and 122B models, which use the first five
+hours due to limited GPU availability.
+(1) StreamingBench (Lin et al., 2024) evaluates streaming
+video understanding through multiple-choice questions.
+We use it to establish whether Spool preserves the back-
+bone model’s video understanding accuracy.
+(2) PhoStream (Lu et al., 2026) extends the evaluation to
+open-ended question answering over long video streams
+in mobile scenarios. It assesses whether Spool preserves
+the contextual information needed for temporal reason-
+ing and free-form answer generation.
+(3) FastBench (Hu et al., 2026) focuses on rapidly changing
+scenes with brief events that require dense temporal
+sampling. We use it to evaluate Spool’s latency and
+answer quality when capturing fine-grained temporal
+evidence requires frequent frame updates.
+(4) Beyond3D (Ma et al., 2026) evaluates spatiotemporal
+reasoning in egocentric videos, with questions about
+objects that have been moved and subsequently left the
+field of view. It tests whether Spool preserves the evolv-
+ing spatial context needed for embodied applications
+such as robotic assistance.
+Baselines. For each model and benchmark, we compare
+Spool against two inference paths provided by vLLM-
+Omni (vLLM-Omni Contributors, 2025), an open-source
+inference engine for multimodal workloads.
+(1) vLLM-Omni: The native per-query inference path,
+which prefills the video context when a query arrives.
+(2) vLLM-Omni + Incremental Prefill (vLLM-Omni Con-
+tributors, 2025): The streaming inference path, which
+prefills incoming frames ahead of queries and reuses
+the resulting prefix cache at query time.
+Metrics. We evaluate Spool in terms of inference efficiency
+and answer quality. For efficiency, we report time-to-first-
+token (TTFT), measured from query arrival to the first out-
+put token. For answer quality, we report results in both
+online and offline settings for each model–benchmark pair,
+using accuracy for multiple-choice tasks and benchmark-
+specific quality scores for open-ended tasks.
+Hardware. In the online experiments, we use the smallest
+GPU available to us for each model. This is an A100 40 GB
+for Qwen3.5-9B and Nemotron-VL Nano-12B, a GH200 for
+Qwen3.5-27B, a B200 for Qwen3.6-35B-A3B, and a B300
+for Qwen3.5-122B-A10B. The memory ablation (Table 4)
+runs each model on one A100 40 GB GPU.
+5.2 Online Serving
+In the online setting, benchmark videos stream in real time.
+A client sends frames at wall-clock speed, with questions
+arriving at scheduled timestamps while frames continue to
+buffer. This tests a method’s accuracy and responsiveness
+under live compute and demand constraints. The server pro-
+cesses one question at a time following the given question
+time in the benchmark. If the system is currently busy, new
+questions are dropped rather than queued, penalizing slow
+methods with lost questions. Incoming frames, however, are
+never dropped and are buffered.
+Takeaways. Spool sharply shortens the latency tail (Ta-
+ble 1): it lowers p95 TTFT in all 20 tests by a geometric
+mean of 6.6×over the faster baseline (up to 35.7×) and
+
+===== PDF PAGE 10 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Benchmark Method Qwen3.5 Nemotron-VL Qwen3.5 Qwen3.6 Qwen3.5
+9B Nano-12B 27B 35B-A3B 122B-A10B
+PhoStream
+vLLM-Omni 31.53 5.52 12.11 8.13 5.57
+vLLM-Incremental 12.22 2.23 5.79 2.44 2.02
+StreamingBench
+vLLM-Omni 31.59 5.55 9.64 11.74 8.02
+vLLM-Incremental 11.70 2.24 4.51 1.84 1.99
+FastBench
+vLLM-Omni 4.00 6.00 5.23 0.88 1.04
+vLLM-Incremental 0.90 4.03 2.71 0.31 0.45
+BEYOND3D
+vLLM-Omni 60.55 191.42 298.61 287.89 258.73
+vLLM-Incremental 2.33 6.96 6.17 8.03 9.09
+Spool (Ours) Spool (Ours) Spool (Ours) Spool (Ours) 0.34 (×35.7) 0.35 (×33.8) 0.13 (×6.8) 0.81 (×2.9) 0.17 (×13.0) 0.17 (×13.3) 0.14 (×28.2) 0.97 (×7.2) 0.29 (×20.0) 0.28 (×16.2) 0.23 (×11.9) 1.82 (×3.4) 0.91 (×2.7) 0.25 (×7.4) 0.15 (×2.1) 1.31 (×1.5)
+0.33 (×6.0)
+0.21 (×2.1)
+3.49 (×2.3) 6.60 (×1.4)
+Table 1. Online p95 TTFT (s, ↓). Spool can maintain real-time performance as live video streams in, achieving the lowest tail latency
+in all 20 model–benchmark tests: a geometric-mean speedup of 6.6×over the faster baseline and 33.8×over vLLM-Omni. Gains are
+largest on smaller models (0.34 s vs. 12.22 s on PhoStream with Qwen3.5-9B, 35.7×) and remain clear at the largest scale (0.33 s vs.
+1.99 s on StreamingBench with Qwen3.5-122B-A10B). (Parentheses are speedup over the faster baseline.)
+Benchmark Method Qwen3.5 Nemotron-VL Qwen3.5 Qwen3.6 Qwen3.5
+9B Nano-12B 27B 35B-A3B 122B-A10B
+PhoStream
+vLLM-Omni 54.06 55.72 67.16 67.66 70.15
+vLLM-Incremental 61.25 57.71 71.64 69.65 71.14
+StreamingBench
+vLLM-Omni 78.79 72.50 80.63 80.00 85.63
+vLLM-Incremental 84.24 77.50 86.88 83.75 88.13
+FastBench
+vLLM-Omni 32.35 30.39 40.20 34.31 37.91
+vLLM-Incremental 31.05 29.41 39.22 35.95 35.95
+BEYOND3D
+vLLM-Omni 6.78 3.44 4.21 2.54 2.64
+vLLM-Incremental 22.93 11.94 24.74 12.40 10.08
+Spool (Ours) Spool (Ours) Spool (Ours) Spool (Ours) 64.27 (+3.0%) 84.24 (+0.0%) 35.95 (+3.6%) 31.41 (+8.5%) 56.22 (−1.5%) 75.00 (−2.5%) 30.72 (+0.3%) 69.15 (−2.5%) 86.88 (+0.0%) 41.83 (+1.6%) 30.32 (+18.4%) 35.14 (+10.4%) 69.15 (−0.5%) 82.50 (−1.3%) 35.29 (−0.7%) 19.04 (+6.6%) 71.14 (+0.0%)
+86.88 (−1.3%)
+37.58 (−0.3%)
+13.71 (+3.6%)
+Table 2. Online accuracy (%, ↑). By answering on time, Spool drops fewer questions under live load and answers more correctly than
+both baselines where they fall behind. On BEYOND3D, it improves over the more accurate baseline by 3.6–18.4 points (mean 9.5), such
+as 30.32% vs. 11.94% with Nemotron-VL Nano-12B. On the other benchmarks, it stays within−2.5 to +3.6 points. Averaged over all
+tests, Spool reaches 52.8%, compared with 50.3% for vLLM-Incremental and 45.4% for vLLM-Omni. Questions dropped while the
+server is busy count as incorrect. (Parentheses are percentage points change over the more accurate baseline.)
+33.8×over vLLM-Omni, keeping p95 under 1 s in 16 of 20
+tests versus 3 for incremental prefill. Because slow answers
+drop questions, this also raises accuracy (Table 2): Spool av-
+erages 52.8% versus 50.3% for incremental prefill, gaining
+up to 18.4 points on Beyond3D. Appendix D reports p50
+TTFT (Table 5) and full TTFT CDFs (Figure 10).
+5.3 Offline Answer Quality
+In the offline setting, the client sends all frames up to a
+question’s timestamp as fast as the server can ingest them,
+then pauses for the server’s answer before continuing. The
+server applies the same bounded frame window as in the
+online setting. This removes wall-clock constraints to isolate
+answer quality from streaming speed, ensuring accuracy
+differences stem solely from how each policy represents the
+video.
+Takeaways. Without timing pressure, Spool matches base-
+line answer quality (Table 3): it stays within−1.6 to +1.8
+points of the more accurate baseline in each of the 24 tests
+
+===== PDF PAGE 11 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Benchmark Method Qwen3.5 Qwen3.5 Nemotron-VL Qwen3.5 Qwen3.6 Qwen3.5
+0.8B 9B Nano-12B 27B 35B-A3B 122B-A10B
+PhoStream
+vLLM-Omni 41.59 60.87 50.66 69.00 69.65 72.14
+vLLM-Incremental 41.59 62.57 51.61 68.05 69.65 71.14
+StreamingBench
+vLLM-Omni 72.32 83.64 81.41 86.06 80.63 86.88
+vLLM-Incremental 73.13 85.66 83.43 88.08 83.13 88.13
+FastBench
+vLLM-Omni 25.49 33.99 30.72 39.87 36.27 41.18
+vLLM-Incremental 27.78 35.62 30.39 40.52 36.60 42.16
+BEYOND3D
+vLLM-Omni 28.76 37.90 34.58 49.14 37.97 37.77
+vLLM-Incremental 25.56 38.18 34.19 49.23 36.47 36.45
+Spool (Ours) Spool (Ours) Spool (Ours) Spool (Ours) 41.97 (+0.4%) 63.33 (+0.8%) 51.04 (−0.6%) 69.94 (+0.9%) 68.66 (−1.0%) 71.14 (−1.0%)
+72.12 (−1.0%) 85.25 (−0.4%) 81.82 (−1.6%) 88.08 (+0.0%) 82.50 (−0.6%) 86.88 (−1.3%)
+27.78 (+0.0%) 35.62 (+0.0%) 31.37 (+0.7%) 41.83 (+1.3%) 35.95 (−0.7%) 42.16 (+0.0%)
+30.58 (+1.8%) 37.47 (−0.7%) 34.77 (+0.2%) 48.04 (−1.2%) 37.26 (−0.7%) 38.82 (+1.0%)
+Table 3. Offline accuracy (%, ↑). Spool’s windowed state maintenance preserves the backbone’s answer quality: without timing pressure,
+it stays within−1.6 to +1.8 points of the more accurate baseline in each of the 24 tests and has the highest mean accuracy, 54.4% vs.
+54.1% for vLLM-Incremental and 53.7% for vLLM-Omni. Combined with the large online gains (Table 2), this shows that Spool’s online
+advantage comes from answering on time, not from changing what the model sees. (Parentheses are percentage points change over the
+more accurate baseline.)
+Naive cache +Segment tree cache +KV Filling
+Qwen3.5-0.8B
+Qwen3.5-9B
+Nemotron-VL Nano-12B
+Configuration Qwen3.5 Nemotron-VL
+0.8B 9B Nano-12B
+Latency per ingested
+frame (ms) ↓
+120
+90
+60
+30
+0
+106.7 101.7 98.8
+93.1
+85.3
+78.1 73.7
+79.3 76.9
+No Spool 5.53 27.33 27.06
++ Naive cache 8.52 30.93 31.06
++ Segment tree 10.77 33.93 35.43
++ KV Filling 9.43 32.16 35.05
+Figure 6. Component ablation: latency per ingested frame (ms,
+↓) as caching components are added, from a naive cache to the
+segment tree cache and KV filling.
+and has the highest mean accuracy, 54.4% versus 54.1%
+and 53.7%. Its small offline Beyond3D differences, against
+large online gains, indicate that the online advantage comes
+from answering on time.
+5.4 Component Ablations
+We expect the segment tree to reduce recurrent-state recon-
+struction work at the cost of extra cached summaries (§3.3),
+and KV filling to reduce attention-cache reclamation work
+(§3.4). We compare naive caching, the segment tree cache,
+and the segment tree with KV filling on Qwen3.5-0.8B,
+Qwen3.5-9B, and Nemotron-VL Nano-12B, using the same
+settings as the PhoStream evaluation with Qwen3.5. Fig-
+ure 6 reports latency per ingested frame; Table 4 reports
+peak allocated GPU memory during ingestion and question
+answering, including a no-caching reference.
+Frame ingestion. Adding the segment tree lowers latency
+Table 4. Peak GPU memory (GiB, ↓). Each of Spool’s compo-
+nents has a modest memory cost: the segment tree trades 2.3–
+4.4 GiB for 4.7–14.8% lower per-frame latency (Figure 6), and KV
+filling recovers 0.38–1.77 GiB of it while lowering latency further.
+Overall, the full system uses 9.2% more memory on average than
+the naive cache.
+by 4.7–14.8% relative to naive caching, with the largest
+reduction on Nano-12B, from 93.1 to 79.3 ms per frame.
+KV filling, added with the segment tree already enabled,
+lowers it by a further 2.9–5.6%, for a total reduction of
+7.4–17.4%.
+Memory cost. Table 4 shows that compared to naive
+caching the segment tree adds 2.25–4.37 GiB of peak al-
+location. Adding KV filling reduces peak allocation by
+0.38–1.77 GiB relative to the segment tree alone. Overall,
+the net overhead remains modest: peak allocation increases
+by 9.2% on average across the three models relative to naive
+caching.
+
+===== PDF PAGE 12 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+KL Divergence
+0.12
+0.08
+0.04
+0.00
+Accuracy gain
+0 512 1024
+Expired frames
+Spool w/o recon.
+Spool
+>8×
+5
+4
+3
+2
+1
+0
+none
+>0.5×
+>1×
+>2×
+>4×
+Expired frames
+(× window)
+(a) KL divergence.
+(b) Accuracy gain.
+Figure 7. Effect of state reconstruction on output fidelity. (a)
+Output KL divergence from vLLM-Omni remains near 0.04
+through 1024 expired frames with reconstruction, but accumu-
+lates without it. (b) Accuracy gain (points) from reconstruction
+on PhoStream’s backward questions, which target earlier video
+content, grouped by expired frames relative to window size. Both
+variants perform identically before expiration; reconstruction gains
+2.4 points after half a window expires and 3.8–4.7 points beyond
+two windows.
+5.5 Fidelity under Window Expiry
+In Figure 7(a), we plot the KL divergence relative to vLLM-
+Omni. We observe that, without continually updating the
+GDN state, error continues to accumulate over time. In
+contrast, with state reconstruction, the KL divergence stays
+roughly constant at about 0.04 as the window advances,
+showing that Spool’s approximation error is bounded rather
+than accumulating over time. We see this constant approxi-
+mation across a variety of models and benchmarks in Ap-
+pendix C.
+In Figure 7(b), we plot PhoStream’s "backward" questions,
+which ask about earlier parts of the video. We compare
+Spool with and without state reconstruction on the same
+questions. The two give identical answers when no frames
+have expired, but once old frames start dropping out, Spool’s
+lead grows to about 4–5 points. This suggests state recon-
+struction matters most when a question depends on context
+the window has already discarded. Appendix B shows for-
+mally that when expired history hurts the current question,
+Spool without state reconstruction is strictly less accurate
+than Spool.
+6 RELATED WORK
+Reusing model state. SGLang and Marconi reuse match-
+ing prefixes, with Marconi also caching recurrent check-
+points (Zheng et al., 2024; Pan et al., 2024). Tail-Replay ap-
+proximates matched-prefix state from a short tail of cached
+attention outputs (Liu et al., 2026), while CacheBlend
+selectively recomputes tokens to reuse non-prefix KV
+chunks (Yao et al., 2024). A recurrent checkpoint still incor-
+porates expired blocks when the window’s left boundary ad-
+vances. Spool instead composes all retained blocks’ cached
+transformations from the fixed prefix anchor. This preserves
+the full retained window’s recorded updates without replay-
+ing token activations.
+Recurrent composition and window aggregation. Affine
+composition underlies efficient Mamba and delta-rule ker-
+nels (Gu & Dao, 2023; Dao & Gu, 2024; Yang et al., 2024;
+2025). ReplaySSM caches recurrent inputs for decoding
+and speculative suffix rollback (Liou et al., 2026). HLA-
+WM also caches affine transformations without training, but
+recomposes history selected by camera geometry for video
+generation (Chen et al., 2026). Associative window aggrega-
+tion is established in stream processing, including Reactive
+Aggregator’s trees and DABA’s constant-time FIFO oper-
+ations (Tangwongsan et al., 2015; 2017). Spool instead
+maintains the recent video window by caching interval com-
+positions in a segment tree as the oldest blocks expire.
+Streaming video inference. StreamingVLM and InfiniteVL
+adapt training or attention structure for long inputs (Xu
+et al., 2026; Tao et al., 2025), while Video DeltaNet targets
+video generation with hybrid recurrent attention (Xi et al.,
+2026). Training-free methods compress or retrieve video
+KV (Zhang et al., 2026a; Di et al., 2025; Chen et al., 2025b);
+SimpleStream demonstrates competitive recent-frame win-
+dows (Shen et al., 2026). KV retention alone leaves recur-
+rent history unchanged. Spool reconstructs recurrent state
+after expiry on a pretrained hybrid backbone without further
+training.
+Memory selection and storage. StreamingLLM, H2O, and
+SnapKV retain sink, recent, or important KV entries (Xiao
+et al., 2023; Zhang et al., 2023; Li et al., 2024). DeltaS
+and GateSight use recurrent-state signals for KV selec-
+tion (Kwon et al., 2026; Li et al., 2026), while DAMP com-
+presses recurrent states with mixed precision (Zhang et al.,
+2026b). PagedAttention and OPKV manage allocation and
+recall (Kwon et al., 2023; Lao et al., 2026). Spool instead
+reconstructs recurrent state after expiry, excluding expired
+blocks’ recorded updates from each layer.
+7 CONCLUSION
+Hybrid VLMs need to expire old frames without replaying
+retained context. Spool does so without retraining through
+cached affine transformations, segment tree reconstruction,
+and KV tail filling. Across five VLMs and four benchmarks,
+it achieves the lowest p95 TTFT in all 20 model–benchmark
+tests, with a geometric mean speedup of 6.6×, and an av-
+erage online accuracy gain of 2.3 percentage points, each
+against the stronger baseline for that metric.
+ACKNOWLEDGEMENTS
+This work was supported by Quanta Computer, Inc. under
+the AIR Project and by NSF Award 2616029.
+
+===== PDF PAGE 13 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+AI USAGE DISCLOSURE
+We used ChatGPT and Claude to help polish the manuscript
+text and assist with scripts used in this work. Our use of
+these tools was limited to writing and scripting assistance.
+REFERENCES
+Chen, J., Zeng, Z., Lin, Y., Li, W., Ma, Z., and Shou, M. Z.
+LiveCC: Learning video LLM with streaming speech
+transcription at scale. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pp. 29083–29095, 2025a.
+Chen, Y., Zhang, X., Hu, S., Han, X., Liu, Z., and Sun, M.
+Stuffed mamba: Oversized states lead to the inability to
+forget. arXiv preprint arXiv:2410.07145, 2024.
+Chen, Y., Bai, X., Wang, Z., Bai, C., Dai, Y., Lu, M.,
+and Zhang, S. StreamKV: Streaming Video Question-
+Answering with Segment-based KV Cache Retrieval and
+Compression, 2025b. URL https://arxiv.org/
+abs/2511.07278.
+Chen, Z., Chen, F., Lin, X., Wu, X., He, J., Cai, J., and
+Zhuang, B. HLA-WM: Hybrid Linear Attention for Long-
+Horizon Video World Models, 2026. URL https://
+arxiv.org/abs/2610.05739.
+Dao, T. and Gu, A. Transformers are SSMs: Generalized
+Models and Efficient Algorithms Through Structured
+State Space Duality, 2024. URL https://arxiv.
+org/abs/2405.21060.
+Dao, T., Fu, D., Ermon, S., Rudra, A., and Ré, C. FlashAt-
+tention: Fast and Memory-Efficient Exact Attention with
+IO-Awareness. In Advances in Neural Information Pro-
+cessing Systems, volume 35, pp. 16344–16359, 2022. doi:
+10.52202/068431-1189.
+Di, S., Yu, Z., Zhang, G., Li, H., Zhong, T., Cheng, H.,
+Li, B., He, W., Shu, F., and Jiang, H. Streaming Video
+Question-Answering with In-context Video KV-Cache
+Retrieval, 2025. URL https://arxiv.org/abs/
+2503.00540.
+Gu, A. and Dao, T. Mamba: Linear-Time Sequence Mod-
+eling with Selective State Spaces, 2023. URL https:
+//arxiv.org/abs/2312.00752.
+Hu, Y., Shi, W., Bo, Y., Lu, X., Guo, X., Li, S., He, Y., Guan,
+H., Sun, P., Yang, Y., Li, W., Liu, R., and Li, H. Fast-
+Bench: Can streaming VLMs perceive high-dynamic real-
+world streams?, 2026. URL https://arxiv.org/
+abs/2610.12427.
+Kwon, T., Kim, S., Kim, H., and Kim, M. H. DeltaS:
+Reading the Gated Linear Attention State for KV Cache
+Eviction in Streaming Video, 2026. URL https://
+arxiv.org/abs/2609.27470.
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Effi-
+cient Memory Management for Large Language Model
+Serving with PagedAttention. In SOSP, 2023.
+Lao, H., Li, X., Xu, R., Chen, L., Zhu, X., and Zhang,
+J. OPKV: A high-throughput plugin-driven framework
+for recallable sparsity in paged KV cache systems. In
+Proceedings of Machine Learning and Systems, volume 8,
+2026.
+Li, J., Lou, J., and Li, J. GateSight: Recurrent Mem-
+ory Anticipates Attention Memory for Query-Agnostic
+KV Eviction in Hybrid LLMs, 2026. URL https:
+//arxiv.org/abs/2610.14754.
+Li, Y., Huang, Y., Yang, B., Venkitesh, B., Locatelli, A., Ye,
+H., Cai, T., Lewis, P., and Chen, D. SnapKV: LLM Knows
+What You are Looking for Before Generation, 2024. URL
+https://arxiv.org/abs/2404.14469.
+Lin, J., Fang, Z., Chen, C., Wan, Z., Luo, F., Li, P., Liu,
+Y., and Sun, M. StreamingBench: Assessing the Gap
+for MLLMs to Achieve Streaming Video Understand-
+ing, 2024. URL https://arxiv.org/abs/2411.
+03628.
+Liou, Z.-W., Nover, H., Naik, A., Skliar, A., Shovkun, I.,
+Shahaf, I., and Dao, T. ReplaySSM: Cache SSM Inputs,
+Not State, 2026. URL https://arxiv.org/abs/
+2610.13778.
+Liu, Y., Qi, R., Wu, X., Liu, P., and Chen, J. Tail-Replay:
+Escaping the Curse of Linear Attention in Prefix Caching
+for Hybrid LLMs, 2026. URL https://arxiv.org/
+abs/2608.30310.
+Lu, X., Guan, H., Bo, Y., Chen, J., Guo, X., Li, S., Liu,
+F., Sun, P., Li, X., Zhang, W., Yang, X., Liu, R., and Li,
+H. PhoStream: Benchmarking real-world streaming for
+omnimodal assistants in mobile scenarios, 2026. URL
+https://arxiv.org/abs/2601.22575.
+Ma, F., Ban, I. A., Homburg, E., Goletto, G., Pautrat,
+R., Rad, M., Plizzari, C., and Pollefeys, M. Long
+time no see: Benchmarking VLMs for out-of-sight spa-
+tiotemporal reasoning in egocentric videos, 2026. URL
+https://arxiv.org/abs/2609.34630.
+NVIDIA. NVIDIA Nemotron Nano V2 VL, 2025. URL
+https://arxiv.org/abs/2511.03929.
+NVIDIA. Nemotron 3.5 Super and Lightning: Open, effi-
+cient mixture-of-experts hybrid Mamba-transformer mod-
+els for agentic AI, 2026. URL https://arxiv.org/
+abs/2610.38095.
+
+===== PDF PAGE 14 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Pan, R., Wang, Z., Jia, Z., Karakus, C., Zancato, L., Dao,
+T., Wang, Y., and Netravali, R. Marconi: Prefix Caching
+for the Era of Hybrid LLMs, 2024. URL https://
+arxiv.org/abs/2411.19379.
+Qwen Team. Qwen3.5: Towards native multimodal
+agents. https://qwen.ai/blog?id=qwen3.5,
+February 2026. Model card and configuration: https:
+//huggingface.co/Qwen/Qwen3.5-9B.
+Shen, Y., Tian, S., Yang, J., and Liu, Z. A Simple Baseline
+for Streaming Video Understanding, 2026. URL https:
+//arxiv.org/abs/2604.02317.
+Su, J., Lu, Y., Pan, S., Murtadha, A., Wen, B., and Liu,
+Y. RoFormer: Enhanced Transformer with Rotary Posi-
+tion Embedding, 2021. URL https://arxiv.org/
+abs/2104.09864.
+Su, Y., Choudhuri, A., Gao, Z., Planche, B., Nguyen, V. N.,
+Zheng, M., Shen, Y., Innanje, A., Chen, T., Elhamifar, E.,
+and Wu, Z. MedGRPO: Multi-Task Reinforcement Learn-
+ing for Heterogeneous Medical Video Understanding. In
+CVPR, 2026.
+Tangwongsan, K., Hirzel, M., Schneider, S., and Wu, K.-
+L. General incremental sliding-window aggregation.
+Proceedings of the VLDB Endowment, 8(7):702–713,
+2015. doi: 10.14778/2752939.2752940. URL https:
+//doi.org/10.14778/2752939.2752940.
+Tangwongsan, K., Hirzel, M., and Schneider, S. Low-
+Latency Sliding-Window Aggregation in Worst-Case
+Constant Time. In Proceedings of the 11th ACM
+International Conference on Distributed and Event-
+based Systems, pp. 66–77, 2017. doi: 10.1145/
+3093742.3093925. URL https://doi.org/10.
+1145/3093742.3093925.
+Tao, H., Liao, B., Chen, S., Yin, H., Zhang, Q., Liu,
+W., and Wang, X. InfiniteVL: Synergizing Linear
+and Sparse Attention for Highly-Efficient, Unlimited-
+Input Vision-Language Models, 2025. URL https:
+//arxiv.org/abs/2512.08829.
+vLLM-Omni Contributors. vLLM-Omni: Easy, fast,
+and cheap omni-modality model serving. https:
+//github.com/vllm-project/vllm-omni,
+2025. Streaming video input API: https:
+//docs.vllm.ai/projects/vllm-omni/
+en/latest/serving/video_stream_api/.
+Xi, H., Xie, Y., Zhao, H., Zhang, Y., Liu, M., Creavin,
+T., Keutzer, K., Li, X., Lv, Z., Xu, C., and Feng, H.
+Video DeltaNet: A Video-Native Hybrid Attention for
+Livestream Video Generation, 2026. URL https://
+arxiv.org/abs/2609.20744.
+Xiao, G., Tian, Y., Chen, B., Han, S., and Lewis, M.
+Efficient Streaming Language Models with Attention
+Sinks, 2023. URL https://arxiv.org/abs/
+2309.17453.
+Xu, R., Xiao, G., Chen, Y., He, L., Lu, Y., and Han,
+S. StreamingVLM: Real-time understanding for infi-
+nite video streams. In International Conference on
+Learning Representations (ICLR), 2026. URL https:
+//arxiv.org/abs/2510.09608.
+Yang, S., Wang, B., Zhang, Y., Shen, Y., and Kim, Y. Par-
+allelizing Linear Transformers with the Delta Rule over
+Sequence Length, 2024. URL https://arxiv.org/
+abs/2406.06484.
+Yang, S., Kautz, J., and Hatamizadeh, A. Gated delta
+networks: Improving Mamba2 with delta rule. In In-
+ternational Conference on Learning Representations
+(ICLR), 2025. URL https://arxiv.org/abs/
+2412.06464.
+Yao, J., Li, H., Liu, Y., Ray, S., Cheng, Y., Zhang, Q., Du, K.,
+Lu, S., and Jiang, J. CacheBlend: Fast Large Language
+Model Serving for RAG with Cached Knowledge Fu-
+sion, 2024. URL https://arxiv.org/abs/2405.
+16444.
+Yew, W. C., Xu, H., Saha, S., Fan, X., Ong, H. H., Wang,
+D. Y., Sarkar, K., Yang, Z., and Guan, D. Dynamic
+content moderation in livestreams: Combining supervised
+classification with MLLM-boosted similarity matching.
+In Proceedings of the 32nd ACM SIGKDD Conference
+on Knowledge Discovery and Data Mining (KDD), 2026.
+doi: 10.1145/3770854.3783936.
+Zhang, H., Yang, S., Fu, J., Ng, S.-K., and Qiu, X. HER-
+MES: KV Cache as Hierarchical Memory for Efficient
+Streaming Video Understanding, 2026a. URL https:
+//arxiv.org/abs/2601.14724.
+Zhang, T., Tan, J., Sun, P., Yu, Y., Su, Z., Jiang, Z., Xie,
+Y., Cai, X., and Zeng, Z. DAMP: Decay-Aware Mixed-
+Precision Recurrent-State Quantization, 2026b. URL
+https://arxiv.org/abs/2608.27513.
+Zhang, Z., Sheng, Y., Zhou, T., Chen, T., Zheng, L., Cai,
+R., Song, Z., Tian, Y., Ré, C., Barrett, C., Wang, Z.,
+and Chen, B. H2O: Heavy-Hitter Oracle for Efficient
+Generative Inference of Large Language Models, 2023.
+URL https://arxiv.org/abs/2306.14048.
+Zhang, Z., Sun, Z., Zhang, Z., Peng, Z., Zhao, Y., Wang,
+Z., Luo, Z., Zuo, R., and He, X. “I can see forever!”:
+Evaluating real-time VideoLLMs for assisting individuals
+with visual impairments, 2025. URL https://arxiv.
+org/abs/2505.04488.
+
+===== PDF PAGE 15 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Bar-
+rett, C., and Sheng, Y. SGLang: Efficient Execution of
+Structured Language Model Programs. In NeurIPS, 2024.
+Zhuge, H., Wang, S., Shao, H., Chien, B., and Ghosh, D.
+Demonstration-based visual anomaly detection in man-
+ufacturing factory using vision-language models. In An-
+nual Conference of the PHM Society, volume 18, 2026.
+doi: 10.36001/phmconf.2026.v18i1.4811.
+APPENDIX
+A MONOID STRUCTURE OF RECURRENT
+STATE SUMMARIES
+Theorem A.1 (Monoid of affine summaries). Affine sum-
+maries (A,B) form a non-commutative monoid under the
+merge in Equation (6), with identity (I,0).
+Proof of Theorem A.1. Fix dk,dv ≥1 and use exact arith-
+metic. Let MA = Rdk×dk ×Rdv×dk be the space of affine
+summaries (A,B). Denote the merge in Equation (6) by ⋆.
+Let xa,k = (Aa,k,Ba,k) and xk,b = (Ak,b,Bk,b) be arbi-
+trary elements of MA, labeled by adjacent half-open block
+ranges [a,k) and [k,b) with a<k<b. Their chronological
+merge is
+xa,k ⋆xk,b = (Aa,b,Ba,b)
+Aa,b= Aa,kAk,b
+Ba,b= Ba,kAk,b + Bk,b
+The product Aa,kAk,b has shape dk ×dk, and the sum
+Ba,kAk,b + Bk,b has shape dv ×dk. Thus ⋆is closed on
+MA.
+To prove associativity, introduce an arbitrary third summary
+xb,c = (Ab,c,Bb,c) labeled by the next range [b,c), with
+b<c. Expanding either parenthesization of xa,k⋆xk,b⋆xb,c
+using distributivity and associativity of matrix multiplication
+yields the same coordinates:
+Aa,c = Aa,kAk,bAb,c
+Ba,c = Ba,kAk,bAb,c
++ Bk,bAb,c + Bb,c
+Hence ⋆is associative. Let I be the dk ×dk identity and 0
+the dv ×dk zero matrix. For any (A,B) ∈MA,
+(I,0) ⋆(A,B) = (IA,0A+ B) = (A,B)
+(A,B) ⋆(I,0) = (AI,BI+ 0) = (A,B)
+Therefore (I,0) is a two-sided identity, and (MA,⋆) is a
+monoid.
+The monoid is not commutative. Choose any nonzero E ∈
+Rdv×dk and let x= (2I,0) and y= (I,E). Then
+x⋆y= (2I,E) ̸= (2I,2E) = y⋆x
+Corollary A.2 (Monoid of residual summaries). Residual
+summaries (D,B) form a non-commutative monoid under
+the merge in Equation (7), with identity (0,0).
+Proof of Corollary A.2. Let (MA,⋆) be the affine sum-
+mary monoid of Theorem A.1 and MD = Rdk×dk ×
+Rdv×dk the space of residual summaries (D,B). Denote
+the merge in Equation (7) by ⋄. The map Φ : MA →MD
+given by Φ(A,B) = (A−I,B) is bijective, with inverse
+Φ−1(D,B) = (I + D,B). Take arbitrary affine sum-
+maries xa,k = (Aa,k,Ba,k) and xk,b = (Ak,b,Bk,b) for
+adjacent ranges [a,k) and [k,b). Write Da,k= Aa,k−I
+and Dk,b= Ak,b−I. The residual merge is
+(Da,k,Ba,k) ⋄(Dk,b,Bk,b)
+= (Da,b,Ba,b)
+Da,b= Da,k + Dk,b + Da,kDk,b
+Ba,b= Ba,k + Ba,kDk,b + Bk,b
+Its coordinates satisfy
+Da,b = (I+ Da,k)(I+ Dk,b)−I
+= Aa,kAk,b−I
+Ba,b= Ba,k(I+ Dk,b) + Bk,b
+= Ba,kAk,b + Bk,b
+Consequently,
+Φ(xa,k ⋆xk,b) = Φ(xa,k) ⋄Φ(xk,b)
+The bijection therefore transports closure and associativ-
+ity of ⋆to ⋄, and transports the identity to Φ(I,0) = (0,0),
+where the two zero matrices have shapes dk×dk and dv×dk.
+This proves that (MD,⋄) is a monoid and that Φ is an iso-
+morphism. The residual monoid inherits non-commutativity
+from the affine monoid through this isomorphism.
+Finally, for any state S ∈Rdv×dk
+,
+SA+ B= S+ S(A−I) + B
+Thus Φ preserves the represented state transformation. In
+either representation, merging the summaries of [a,k) and
+[k,b) applies Fa,k first and Fk,b second, as required by
+chronological composition.
+B ANALYSIS OF SPOOL
+In the following analysis, we prove that if the old history
+has a negative influence on the current question, then Spool
+without state reconstruction is strictly worse than Spool.
+For ξ= (H,X,q) with expired history H, retained window
+X, and query q, let y= f(X,q) be the target among K ≥2
+candidates and CT,CF the full Spool and Spool without
+state reconstruction caches before the query.
+
+===== PDF PAGE 16 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Write zξ,j(C) ∈R for the full-model candidate score, with
+argmax prediction and fixed tie-breaking. Set Dξ= CF−
+CT and Cξ(t) = CT + tDξ, 0 ≤t≤1, and define
+gξ,j(C) = zξ,y(C)−zξ,j(C), hξ,j(t) = gξ,j(Cξ(t)).
+j ̸= y,
+Assume the scores are C2 near these paths; all bounds below
+are uniform over an input class A.
+Theorem B.1 (Margins and accuracy). Suppose a>r/2 ≥
+0 and, for every ξ∈A, j ̸= y, and t∈[0,1],
+h′
+ξ,j(0) ≤−a, h′′
+ξ,j(t) ≤r.
+Set ∆ = a−r/2 and mF(ξ) = minj̸=ygξ,j(CF). Then
+gξ,j(CT) ≥gξ,j(CF) + ∆. (12)
+For any distribution supported on A,
+Acc(T)−Acc(F) ≥Pr(−∆ <mF(ξ) <0).
+Proof. For h= hξ,j, Taylor’s theorem gives
+h(1)−h(0) ≤h′(0) + r/2 ≤−∆.
+Since minj̸=ygξ,j(CT) ≥mF + ∆, correctness of Spool
+without state reconstruction implies correctness of Spool,
+and only Spool is correct on−∆ <mF <0. Take expecta-
+tions.
+Corollary B.2 (Sampling and perplexity). For untruncated
+candidate softmax at temperature τ >0, write pA = pA(y|
+ξ) and ℓA =−log pA. Under Theorem B.1, with c =
+e−∆/τ
+,
+pT ≥ pF
+pF + c(1−pF) >pF. (13)
+If 0 <l≤pF ≤u<1, then
+pT−pF ≥(1−c)l(1−u),
+ℓT−ℓF ≤log u+ c(1−u) <0,
+PPLT
+≤u+ c(1−u) <1,
+PPLF
+where PPLA = exp[n−1 n
+i=1 ℓA(ξi)] for n ≥1 evalua-
+tion instances in A. Token perplexity uses the full vocabu-
+lary, τ = 1, and common teacher-forced prefixes.
+Proof. Equation (12) implies
+p−1
+T−1 =
+j̸=y
+e−gξ,j(CT)/τ ≤c(p−1
+F−1).
+Rearranging proves (13). Since pF + c(1−pF) ≤1, the
+probability gap is at least (1−c)pF(1−pF). Taking logs
+gives ℓT−ℓF ≤log[pF +c(1−pF)]. Apply the probability
+bounds, then average and exponentiate for perplexity.
+Recurrent layers. For recurrent updates affine in state at
+fixed layer inputs, record Spool without state reconstruc-
+tion’s maps Si = Si−1AF
+i + BF
+i , i = 1,...,n. Starting
+from SF
+left or prefix state SP gives SF or SF0, respectively.
+Subtraction yields
+SF−SF0 = (SF
+left−SP)AF
+1···AF
+n. (14)
+Form CF0 by replacing Spool without state reconstruction’s
+recurrent states with SF0. Set D0 = CF−CF0 and E=
+CF0−CT, so Dξ= D0 + E. Bounds
+∇gξ,j(CT)⊤D0 ≤−a0,
+∇gξ,j(CT)⊤E ≤b0,
+for every j ̸= y give h′
+ξ,j(0) ≤ −a0 + b0 by linearity.
+Theorem B.1 applies with a = a0−b0 under the same
+curvature bound and a0−b0 >r/2.
+C GDN STATE ERROR
+We compare Spool with Spool without reconstruction on
+Beyond3D dataset on Qwen3.5 series. Both methods con-
+sume identical encoded visual features and are compared
+against vLLM for each question.
+For method M, we report the mean relative state error
+¯
+eM =
+1
+L
+L
+ℓ=1
+∥SM
+ℓ,q−SvLLM
+ℓ,q ∥F
+∥SvLLM
+ℓ,q ∥F
+, (15)
+where Lis the number of GDN layers. Figure 8 shows mean
+relative error in GDN state matrix; horizontal positions are
+the mean expired-frame counts in each bin.
+C.1 Per-Layer Error in Qwen3.5-9B
+Figure 9 reports the relative state error separately for all
+24 GDN layers of Qwen3.5-9B under the same evaluation
+protocol.
+D ADDITIONAL ONLINE LATENCY
+RESULTS
+Table 5 reports online p50 TTFT for the same configurations
+as Table 1.
+
+===== PDF PAGE 17 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Mean relative error
+0.4
+0.2
+0.0
+Mean relative error
+0.4
+Spool without reconstruction
+Spool
+0.2
+0.0
+Mean relative error
+0.4
+Spool without reconstruction
+Spool
+0.2
+0.0
+Spool without reconstruction
+Spool
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(a) Qwen3.5-0.8B.
+(b) Qwen3.5-9B.
+(c) Qwen3.5-27B.
+Figure 8. Mean GDN state error. Relative Frobenius error averaged over each model’s GDN layers, comparing Spool with Spool without
+reconstruction against the vLLM reference. The evaluation uses all 9,000 Beyond3D questions.
+Benchmark Method Qwen3.5 Nemotron-VL Qwen3.5 Qwen3.6 Qwen3.5
+9B Nano-12B 27B 35B-A3B 122B-A10B
+PhoStream
+vLLM-Omni 27.08 5.35 12.03 6.86 4.85
+vLLM-Incremental 1.42 0.47 0.28 0.37 0.31
+StreamingBench
+vLLM-Omni 28.39 5.44 9.59 7.93 5.16
+vLLM-Incremental 0.78 0.42 0.25 0.30 0.28
+FastBench
+vLLM-Omni 3.36 5.46 4.90 0.60 0.75
+vLLM-Incremental 0.15 2.66 0.23 0.15 0.23
+BEYOND3D
+vLLM-Omni 10.39 35.12 53.92 72.09 58.56
+vLLM-Incremental 0.87 1.87 1.17 2.07 2.64
+Spool (Ours) Spool (Ours) Spool (Ours) Spool (Ours) 0.33 (×4.3) 0.33 (×2.4) 0.12 (×1.3) 0.40 (×2.1) 0.15 (×3.1) 0.15 (×2.8) 0.14 (×19.6) 0.46 (×4.1) 0.28 (×1.0) 0.27 (×0.9) 0.20 (×1.1) 0.75 (×1.6) 0.19 (×1.9) 0.20 (×1.5) 0.12 (×1.3) 0.28 (×1.1)
+0.29 (×1.0)
+0.19 (×1.2)
+0.91 (×2.3) 1.48 (×1.8)
+Table 5. Online p50 TTFT (s, ↓). Spool’s latency advantage is concentrated in the tail: vLLM-Incremental answers typical questions
+quickly but stalls on a minority, which dominates its p95 (Table 1). Spool still has the lowest or tied-lowest p50 in 18 of 20 tests (1.9×
+geometric mean over the faster baseline, 32.2×over vLLM-Omni), with the largest gap on FastBench with Nemotron-VL Nano-12B
+(0.14 s vs. 2.66 s). vLLM-Incremental is marginally faster on StreamingBench with Qwen3.5-27B and Qwen3.5-122B-A10B, by 0.01–
+0.02 s. Parentheses: speedup over the faster baseline.
+
+===== PDF PAGE 18 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Spool without reconstruction Spool
+Relative error
+0.15
+0.10
+0.05
+0.00
+Relative error
+0.3
+0.2
+0.1
+0.0
+Relative error
+0.3
+0.2
+0.1
+0.0
+Relative error
+0.3
+0.2
+0.1
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(a) GDN 1
+(b) GDN 2
+(c) GDN 3
+(d) GDN 4
+Relative error
+0.2
+0.1
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.3
+0.2
+0.1
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(e) GDN 5
+(f) GDN 6
+(g) GDN 7
+(h) GDN 8
+Relative error
+0.3
+0.2
+0.1
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(i) GDN 9
+(j) GDN 10
+(k) GDN 11
+(l) GDN 12
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.3
+0.2
+0.1
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(m) GDN 13
+(n) GDN 14
+(o) GDN 15
+(p) GDN 16
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(q) GDN 17
+(r) GDN 18
+(s) GDN 19
+(t) GDN 20
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.6
+0.4
+0.2
+0.0
+Relative error
+0.4
+0.2
+0.0
+Relative error
+0.6
+0.4
+0.2
+0.0
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+0 512 1024
+Expired frames
+(u) GDN 21
+(v) GDN 22
+(w) GDN 23
+(x) GDN 24
+Figure 9. Per-layer GDN state error for Qwen3.5-9B. Relative Frobenius error against the vLLM reference for all 24 GDN layers,
+averaged over questions within each expired-frame bin. The evaluation uses all 9,000 Beyond3D questions and a 64-frame retained
+window.
+
+===== PDF PAGE 19 =====
+Spool : Low-Latency Streaming Inference for Hybrid Vision-Language Models
+Qwen3.5-9B · PhoStream
+Qwen3.5-9B · StreamingBench
+Qwen3.5-9B · FastBench
+Qwen3.5-9B · BEYOND3D
+CDF
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+vLLM-Omni
+vLLM-Incremental
+Spool
+0 0.25 0.5 0.75 1
+TTFT (s)
+0 0.25 0.5 0.75 1
+TTFT (s)
+0 0.25 0.5 0.75 1
+TTFT (s)
+0 0.25 0.5 0.75 1
+TTFT (s)
+Qwen3.5-122B-A10B · PhoStream
+Qwen3.5-122B-A10B · StreamingBench
+Qwen3.5-122B-A10B · FastBench
+Qwen3.5-122B-A10B · BEYOND3D
+CDF
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+vLLM-Omni
+vLLM-Incremental
+Spool
+0 2 4 6 8
+TTFT (s)
+0 2 4 6 8
+TTFT (s)
+0 2 4 6 8
+TTFT (s)
+0 2 4 6 8
+TTFT (s)
+Qwen3.6-35B-A3B · PhoStream
+Qwen3.6-35B-A3B · StreamingBench
+Qwen3.6-35B-A3B · FastBench
+Qwen3.6-35B-A3B · BEYOND3D
+CDF
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+vLLM-Omni
+vLLM-Incremental
+Spool
+0 1 2 3 4
+TTFT (s)
+0 1 2 3 4
+TTFT (s)
+0 1 2 3 4
+TTFT (s)
+0 1 2 3 4
+TTFT (s)
+Nemotron-VL Nano-12B · PhoStream
+Nemotron-VL Nano-12B · StreamingBench
+Nemotron-VL Nano-12B · FastBench
+Nemotron-VL Nano-12B · BEYOND3D
+CDF
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+vLLM-Omni
+vLLM-Incremental
+Spool
+0 0.3 0.6 0.9 1.2
+TTFT (s)
+0 0.3 0.6 0.9 1.2
+TTFT (s)
+0 0.3 0.6 0.9 1.2
+TTFT (s)
+0 0.3 0.6 0.9 1.2
+TTFT (s)
+Qwen3.5-27B · PhoStream
+Qwen3.5-27B · StreamingBench
+Qwen3.5-27B · FastBench
+Qwen3.5-27B · BEYOND3D
+CDF
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+CDF
+vLLM-Omni
+vLLM-Incremental
+Spool
+1
+0.8
+0.6
+0.4
+0.2
+0
+vLLM-Omni
+vLLM-Incremental
+Spool
+0 0.5 1 1.5 2
+TTFT (s)
+0 0.5 1 1.5 2
+TTFT (s)
+0 0.5 1 1.5 2
+TTFT (s)
+0 0.5 1 1.5 2
+TTFT (s)
+Figure 10. Empirical CDFs of online TTFT. Rows correspond to Qwen3.5-9B, Qwen3.5-122B-A10B, Qwen3.6-35B-A3B, Nemotron-VL
+Nano-12B, and Qwen3.5-27B. Columns correspond to PhoStream, StreamingBench, FastBench, and BEYOND3D.

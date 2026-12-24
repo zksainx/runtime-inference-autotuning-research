@@ -1,0 +1,1565 @@
+Source: 79_VoxServe_arxiv_v2.pdf
+Pages: 16
+
+===== PDF PAGE 1 =====
+VOXSERVE: STREAMING-CENTRIC SERVING SYSTEM FOR SPEECH
+LANGUAGE MODELS
+Keisuke Kamahori 1 Rohan Kadekodi 1 Garv Ghai 1 2 Wei-Tzu Lee 1 Atindra Jha 3 Stephanie Wang 1
+Arvind Krishnamurthy 1 Baris Kasikci 1
+arXiv:2602.00269v2 [cs.LG] 31 Oct 2026
+ABSTRACT
+Speech Language Models (SpeechLMs) are increasingly deployed for streaming speech generation, where audio
+playback must start quickly and never stall. Serving them requires running two very different model components
+on the same system. An autoregressive LLM backbone emits audio tokens, and a codec converts chunks of those
+tokens into waveforms. Existing systems run the two as separately scheduled stages, and therefore either serialize
+them, let them interfere, or strand capacity by placing them on separate devices. We observe that overlapping the
+backbone and the codec on separate parts of the GPU raises throughput. Although this increases codec latency,
+most chunks can tolerate it, as long as it neither lies on the critical path of time-to-first-audio (TTFA) nor causes a
+playback stall. Based on this insight, we present VOXSERVE, a SpeechLM serving system that allocates GPU
+resources according to the urgency of chunks. VOXSERVE executes work on three asynchronous lanes. The LM
+lane runs the backbone on a large partition of the GPU’s streaming multiprocessors, the background codec lane
+runs on a small partition beside it, and the urgent lane uses the whole GPU. The scheduler queues each request to
+the LM lane and routes every chunk the backbone completes by its urgency. A request’s first chunk and chunks
+close to their playback deadline go to the urgent lane, and the rest are batched on the background lane. On Qwen3-
+TTS, VOXSERVE sustains 1.5×the request rate of the best existing system at a 200 ms TTFA target without
+playback stalls. The code of VOXSERVE is available at https://github.com/vox-serve/vox-serve.
+1 INTRODUCTION
+In recent years, speech models built upon large language
+model (LLM) foundations have made substantial progress in
+tasks such as Text-to-Speech (TTS) and Speech-to-Speech
+(STS) (Arora et al., 2025). These Speech Language Models
+(SpeechLMs) leverage LLM backbones and neural audio
+codecs (Mousavi et al., 2025) to generate and understand
+speech representations. As illustrated in Figure 1, a typ-
+ical SpeechLM pipeline couples an autoregressive LLM
+backbone that emits discrete audio tokens with a codec that
+reconstructs continuous waveforms, optionally augmented
+by a speech encoder for audio inputs.
+Serving a SpeechLM means running two very different
+model components in the same system. The LLM back-
+bone is an autoregressive decoder that advances every active
+request by one step at a time, much like a text LLM. The
+codec (the decoder of a neural audio codec) converts each
+completed chunk of audio tokens into a waveform.
+1University of Washington 2Georgia Institute of Technology
+3Stanford University. Correspondence to: Keisuke Kamahori
+<kamahori@cs.washington.edu>.
+SpeechLMs are increasingly deployed at scale in real-world
+applications, including virtual assistants, content genera-
+tion, and language access services (OpenAI, 2025; Eleven-
+Labs, 2025; Yao, 2025). The proliferation of powerful
+open-source models has further accelerated the development
+of speech applications that leverage SpeechLMs (Siperco,
+2025; Staniszewski, 2025; Canopy Labs, 2025; Du et al.,
+2024; Wu et al., 2025), increasing demand for efficient
+SpeechLM serving (Peng et al., 2025).
+Most of these deployments require streaming, where the
+user starts listening while the rest of the utterance is still
+being generated. Playback must start quickly, measured as
+Time-To-First-Audio (TTFA), and every later audio chunk
+must arrive before the audio already delivered runs out,
+which we call streaming viability (§2.2). A serving system
+must meet both for every request while serving as many
+requests per GPU as possible.
+Streaming therefore gives SpeechLM serving performance
+requirements that differ from those of text LLM serving. A
+request’s first chunk affects its TTFA, and a chunk close to
+its playback deadline must be decoded in time to prevent
+a stall, so both need low-latency processing. Every other
+chunk is needed only once the audio before it has finished
+playing, which leaves slack to schedule it for throughput
+
+===== PDF PAGE 2 =====
+Speech Output
+CODEC
+···
+Audio Tokens
+LARGE LANGUAGE MODEL
+SPEECH ENCODER
+Speech Input
+Text Tokens
+Text Input
+Figure 1. Typical workflow of SpeechLM inference. An LLM
+backbone autoregressively generates discrete audio tokens from
+text (and optionally audio) inputs, and an audio codec reconstructs
+continuous waveforms from those tokens.
+(§2.2).
+These differences, between the two components and be-
+tween the chunks of a request, create an opportunity that
+text LLM serving does not have. We observe that, due to
+the relatively small sizes of modern speech models, the
+backbone does not always need the whole GPU to achieve
+high performance, and running the codec beside it on the
+streaming multiprocessors (SMs) that the backbone leaves
+idle raises throughput compared to time-slicing the GPU
+between the two components (§2.3).
+Although each codec call incurs a longer latency with fewer
+SMs when run alongside the backbone, in most cases,
+chunks can tolerate this latency penalty. This is because
+most codecs neither lie on the TTFA critical path nor cause
+a playback stall. Therefore, a server can split the SMs be-
+tween the backbone and the codec for this common case
+and give the whole GPU only to the few urgent chunks.
+Existing serving systems do not exploit this opportunity.
+Omni-modal serving systems such as vLLM-Omni (vLLM-
+Omni Team, 2025) and SGLang-Omni (SGLang-Omni
+Team, 2026) pair a mature LLM engine (Kwon et al., 2023;
+Zheng et al., 2024) with a separately scheduled codec stage
+and forward tokens between them in fixed pipeline order,
+and nothing coordinates the two stages or knows which
+chunks are urgent (§2.4).
+Existing systems, therefore, either disaggregate the two
+stages onto separate devices or colocate them on one device
+as black boxes that run independently, and each choice has
+a cost (§2.3, §3.1). Colocated stages either time-share the
+GPU which leaves SMs idle because none of the stages
+saturate the GPU, or run both the stages concurrently on
+separate streams that interfere with each other, causing a
+large codec batch to slow down the LLM steps running be-
+side it, and urgent chunks to queue behind non-urgent ones.
+Disaggregation avoids interference but strands capacity, be-
+cause the LLM-to-codec compute ratio varies across models
+and workloads. No existing system allocates GPU resources
+to codec work according to its urgency.
+We present VOXSERVE, a serving system for SpeechLMs
+built on the insight that GPU resources should be allo-
+cated according to the urgency of each piece of work (§3).
+On each GPU, VOXSERVE executes work on three asyn-
+chronous lanes. The LM lane runs the backbone on a large
+partition of the GPU’s SMs, the background codec lane runs
+the codec on a small partition beside it, and the urgent lane
+runs the codec on the whole GPU at high priority. The
+scheduler queues each request to the LM lane and routes
+every chunk generated by the backbone based on its urgency.
+A request’s first chunk and chunks close to their playback
+deadline go to the urgent lane. The remaining chunks go to
+the background lane, where they wait until enough of them
+form an efficient batch or a playback deadline forces them
+out.
+As a result, the backbone and the codec execute concurrently
+rather than in separate time slices, the first audio chunk is
+never queued behind background work, and codec calls are
+batched efficiently. VOXSERVE also briefly delays a new
+request’s prefill when it would make a running request miss
+its playback deadline.
+We implement VOXSERVE and evaluate it on NVIDIA H100
+GPUs (§4). On Qwen3-TTS, at a 200 ms TTFA target with
+no stalls for at least 90% of requests, VOXSERVE sustains
+48 requests/s per GPU (44 at 99% attainment), 1.5×the
+32 requests/s of the best existing system, SGLang-Omni,
+and 1.4×its load on short utterances. On two other mod-
+els, CosyVoice 3 (Du et al., 2025), whose codec is a flow-
+matching Transformer, and Higgs Audio v3 (Boson AI,
+2026), whose 4B backbone dominates, VOXSERVE serves
+30 and 32 requests/s within the same target, well above the
+best existing system, SGLang-Omni. A strong synchronous
+design with the same kernels and prefill admission serves
+38 requests/s at 90% attainment and 30 at 99%, against 48
+and 44 for VOXSERVE.
+In summary, this paper makes the following contributions:
+1. We characterize SpeechLM serving on GPUs, showing
+that the backbone does not need the whole GPU, that
+dividing the SMs between the backbone and the codec
+raises throughput over time sharing but lengthens codec
+latency, and that urgent chunks and chunks with slack
+therefore need different resources (§2).
+2. We design and implement VOXSERVE, a serving sys-
+tem for SpeechLMs that incorporates an urgency-aware
+execution model that combines asynchronous lanes,
+
+===== PDF PAGE 3 =====
+GPU
+LM step codec batch first chunk slowed LM
+stream 1
+LM SMs
+serialized: LM
+waits for codec
+stream 2
+interference
+codec SMs
+urgent chunk latency
+steady steps
+slow batches
+urgent chunk latency
+time
+time
+time
+(a) Time sharing
+(b) Colocation
+(c) SM partition
+Figure 2. Three ways to place the LLM backbone (LM) and the
+codec on one GPU: (a) time sharing, (b) colocation on concurrent
+streams, and (c) an SM partition. In (b) and (c), urgent chunks wait
+behind codec batches.
+SM partitions chosen among pre-built executables, a
+full-GPU urgent lane, slack-based codec batching, and
+deadline-aware prefill admission (§3).
+3. We show that VOXSERVE achieves higher SLO capac-
+ity than existing systems, with ablations attributing the
+gains to each mechanism (§4).
+VOXSERVE is open source, and its code is available at
+https://github.com/vox-serve/vox-serve.
+2 BACKGROUND AND MOTIVATION
+2.1 SpeechLM Inference
+As shown in Figure 1, a SpeechLM consists of an LLM
+backbone and an audio codec (Peng et al., 2025; Arora et al.,
+2025; Mousavi et al., 2025), plus, in models that accept
+audio input, a speech encoder that runs before prefill (Wu
+et al., 2025; Zeng et al., 2024). The backbone generates
+audio autoregressively, as in text generation, and each step
+emits one audio token per request. The codec, the decoder
+of a neural audio codec, converts the tokens into a waveform.
+To support streaming, it decodes fixed-size chunks of tokens
+as soon as each is complete. The size of each component and
+how much of the GPU it needs vary widely across models
+(Appendix A).
+2.2 Metrics for Speech Serving
+Streaming speech services are judged by how soon audio
+starts and whether it then plays without interruption (Shao
+& Lee, 2025; Howard, 2025; Zeghidour et al., 2025; Ethiraj
+et al., 2025), rather than by the Time-To-First-Token (TTFT)
+and Time-Per-Output-Token (TPOT) of text LLMs (Zhong
+et al., 2024).
+Time-To-First-Audio (TTFA). the client is
+The latency perceived by
+TTFA ≜ t1−t0, (1)
+where t0 is the time at which the client submits the request
+and t1 the time at which the first playable chunk is delivered.
+Unlike TTFT, TTFA includes every backbone step needed
+to complete the first chunk and the codec call that converts
+it, plus the speech encoder when applicable.
+Streaming Viability. Playback proceeds continuously
+from t1, so every later chunk must arrive before the au-
+dio delivered so far has finished playing. With ti the time
+at which the i-th chunk is delivered and Ci its playback
+duration, uninterrupted streaming requires
+ti+1−t1 ≤
+i
+k=1
+Ck , ∀i≥1. (2)
+The constraint is cumulative, so a chunk that arrives early
+builds up buffered audio that absorbs a later delay. It is also
+binary, since delivering a chunk before its deadline brings
+no perceived benefit. A chunk’s slack is the time it can still
+wait before it must be decoded to meet its deadline, that is,
+the time until its deadline (the right-hand side of Equation 2,
+measured from t1) minus its decode time. We call a chunk
+urgent when it cannot wait, as is the case for a request’s first
+chunk, which affects TTFA, and for a later chunk whose
+deadline is close.
+SLO attainment and capacity. A request meets the per-
+request service-level objective (SLO) if its TTFA is at most
+a target T and it never stalls, that is, Equation 2 holds for
+all of its chunks. We set T = 200 ms, following studies of
+turn-taking in conversation (Stivers et al., 2009), telephony
+delay guidelines (ITU-T, 2003), and the latency budgets of
+voice agents (Petra & Limebear, 2026). Attainment at an
+offered request rate is the fraction of requests that meet the
+SLO, counting rejected and failed requests as misses, and
+the SLO capacity of a system is the highest request rate at
+which attainment stays at or above a threshold at that rate
+and every lower one. We use thresholds of 90% and 99%,
+in line with prior LLM serving work (Zhong et al., 2024;
+Patel et al., 2024; Agrawal et al., 2024).
+2.3 Opportunities for Improving SLO Capacity
+SpeechLM serving is heterogeneous along two axes. The
+components of a SpeechLM, the LLM backbone and the
+codec, differ in how often they run and in how much of
+the GPU they need. For Qwen3-TTS, for example, the
+backbone runs one step for every audio token, or 80 ms of
+audio, while the codec runs once per chunk of ten tokens, or
+0.8 s of audio. Moreover, the chunks within a single request
+differ in how soon they must be delivered (§2.2). Together,
+these create opportunities for maximizing SLO capacity in
+SpeechLM serving.
+Here, we analyze Qwen3-TTS (Hu et al., 2026) on one H100
+
+===== PDF PAGE 4 =====
+LM step, batch 8
+LM step, batch 32
+Codec, batch 1
+Codec, batch 16
+Time sharing SM split (LM/codec)
+Batch of 16, beside the backbone
+Single chunk, alone
+Relative speed
+1.0
+0.5
+0.0
+Codec throughput
+(s of audio / s)
+20/112
+1000
+500
+0
+36/96
+1:1
+52/80
+68/64
+84/48
+100/32
+116/16
+Codec latency (ms)
+100
+50
+20
+10
+5
+2
+0 24 48 72 96 132
+SMs allocated (of 132, H100)
+0 100 200 300
+Backbone throughput (s of audio / s)
+8 24 48 64 80 96 112 132
+Codec SMs (of 132)
+(a) Speed vs. number of SMs (b) Throughput of each placement (c) Codec latency on each partition
+Figure 3. Microbenchmarks of Qwen3-TTS on one H100. (a) Speed of each component alone on an SM partition, relative to all 132 SMs.
+(b) Throughput of the backbone (batch 32) and the codec (batches of 16), both running back-to-back, under time sharing or on each SM
+partition (labels: LM/codec SMs). Below the dotted line, the codec falls behind the backbone. (c) Codec latency on each partition, and at
+132 SMs alone on the whole GPU (dotted lines).
+GPU (132 SMs) to quantify the opportunities for improv-
+ing GPU utilization and SLO capacity. First, we run each
+component in isolation to measure how much of the GPU
+it needs (O1). Second, we run both components together
+under different GPU sharing strategies (O2). Finally, we
+compare the codec’s latency with the latency that the chunks
+within a request require (O3).
+O1: High performance does not require the entire GPU.
+SpeechLM backbones and codecs have at most a few billion
+parameters (e.g., the backbone of Qwen3-TTS has 1.7B),
+while modern GPUs offer TB/s of memory bandwidth and
+PFLOP/s of compute. In practice, the backbone does not
+need the entire device (Figure 3a). On 108 of the 132 SMs,
+for instance, it keeps 93–99% of its full-GPU speed.
+O2: Overlapping the components on dedicated SMs
+raises throughput. On one GPU, the backbone and the
+codec can be placed in three ways (Figure 2). Time sharing
+runs them one after the other. Colocation runs them con-
+currently on separate streams and lets the hardware divide
+the SMs between them. An SM partition confines each to a
+disjoint set of SMs, for example with NVIDIA green con-
+texts (NVIDIA, 2026). With more than one GPU, the stages
+can also be disaggregated onto separate devices (§3.3).
+Figure 3b plots the throughput of the backbone and the
+codec when both run back-to-back, under time sharing or on
+each SM partition. Under time sharing, the two components’
+times add up, so every split of time between them gives a
+point on a straight line (dashed). On separate SM partitions,
+the codec uses SMs that the backbone leaves idle (O1).
+Almost every SM partition lies above this line, on the Pareto
+frontier, showing the throughput benefit of running the two
+components side by side on dedicated SMs.
+O3: Urgent and slack chunks need different resources.
+Still, the throughput improvement comes at the cost of
+longer codec latency (Figure 3c). For example, with 24
+SMs, the smallest partition that keeps up with the backbone,
+a batch of 16 chunks takes 49 ms beside the backbone and
+a single chunk 5.0 ms, against 10 and 1.9 ms on the whole
+GPU. Chunks with slack can absorb this latency and thus
+run in large batches on a small partition beside the back-
+bone. Urgent chunks, such as the first chunk of a request,
+cannot (§2.2); they need the whole GPU, if only for a few
+milliseconds, to keep TTFA low.
+Takeaways for system design. To maximize throughput,
+a serving system should split the SMs between the backbone
+and the codec (O1, O2), but it must keep the resulting latency
+growth away from urgent chunks (O3). Urgent chunks are
+few, as a Qwen3-TTS request in our LibriTTS workload
+(§4.1) has 10.2 chunks on average, so about 90% of chunks
+can have slack. A system can therefore split the SMs for the
+common case and handle only the small number of urgent
+chunks specially, which is the design we present next (§3).
+2.4 How Existing Systems Are Built
+SpeechLM deployments today pair a mature LLM serv-
+ing engine (Kwon et al., 2023; Zheng et al., 2024; Vaidya
+et al., 2023) for the backbone with a separate pipeline for
+the codec and any encoder. Omni-modal systems such
+as vLLM-Omni (vLLM-Omni Team, 2025) and SGLang-
+Omni (SGLang-Omni Team, 2026) decompose the model
+into stages declared in a configuration file and run each as
+a separately scheduled unit, often in its own process. The
+backbone stage reuses the LLM engine’s continuous batch-
+ing, the codec runs as a lightweight streaming executor, and
+work moves between them in fixed pipeline order.
+This design leaves the system blind to both axes of hetero-
+geneity (§2.3). Nothing schedules the backbone and the
+codec together or manages how they share the GPU, and the
+system cannot tell urgent chunks from chunks with slack.
+
+===== PDF PAGE 5 =====
+Scheduler
+Clients
+req. 1
+req. 2
+req. 3
+req. 4
+request
+CPU GPU
+LM queue
+Inference engine
+LM lane
+SMs one step
+codec queue
+response
+req. 1
+req. 2
+req. 3
+req. 4
+urgent queue
+LM step: done next now playing
+codec step: played sent, not yet played (slack) future
+next codec step: background urgent
+Codec lane
+Hardware scheduler
+Urgent lane
+time
+KV cache codec cache
+Figure 4. Overview of VOXSERVE. In each iteration, the per-GPU scheduler forms an LM batch and routes each request’s next chunk by
+urgency: first chunks and chunks whose request has little slack go to the urgent lane on all SMs, and other chunks to the background
+codec batch.
+3 DESIGN
+Figure 4 shows an overview of VOXSERVE. VOXSERVE
+colocates the LLM backbone and the codec on a single de-
+vice and gives them separate execution lanes that run asyn-
+chronously. On each GPU, a scheduler on a CPU thread
+queues work on the lanes, and the SMs are split between
+the backbone and the codec. In this section, we first de-
+scribe how asynchronous lanes are designed (§3.1), then
+how VOXSERVE achieves urgency-aware scheduling (§3.2),
+how it scales to distributed settings (§3.3), and how it is
+implemented (§3.4).
+3.1 Asynchronous Lanes on SM Partitions
+In a naive time-sharing design, the LLM backbone and the
+codec take turns (Figure 2a). A naive colocation design
+runs them concurrently on separate streams (Figure 2b)
+and leaves the division of the SMs to the hardware. It
+therefore lacks the control that the SLO-aware scheduling
+of speech models needs, as an urgent chunk waits behind
+codec batches and a large codec batch slows the backbone
+steps running beside it. Naively splitting the SMs between
+them (Figure 2c) keeps the backbone steps steady but is
+also problematic for latency, as codec batches run slowly on
+the small partition and an urgent chunk waits behind them.
+VOXSERVE instead allocates SMs according to the urgency
+of chunks.
+The scheduler drives three lanes, each of which is an in-
+order execution queue with an inference engine that uses
+different portions of GPU SMs. The LM lane runs backbone
+steps with continuous batching, as in text LLM serving
+systems (prefill and decode, including any depth transformer
+and token sampling), on a large portion of the GPU’s SMs.
+The background codec lane runs batches of continuation
+chunks on a usually small, disjoint SM partition beside it.
+The urgent lane runs first chunks and chunks close to their
+playback deadline on the whole GPU at high priority.
+The scheduler accepts requests from users and schedules
+the individual inference requests onto the three lanes. Each
+user request (e.g., a text prompt for TTS) is tokenized and
+queued to the LM lane, and the LM’s output is queued
+to it again until it generates an EOS token. Once enough
+tokens are generated to form a chunk, the chunk is queued
+to one of the other lanes depending on its urgency. If the
+chunk is urgent (i.e., it is the first chunk of a request or
+it has a small amount of slack), it is queued to the urgent
+lane to execute instantly. Otherwise, the chunk is queued
+to the background codec lane and processed in batches to
+maximize throughput, since a small latency increase for
+such chunks does not affect end-to-end performance.
+The scheduler handles each lane separately and gives it new
+work as soon as its previous batch finishes. The LM lane
+therefore keeps issuing backbone steps while a background
+batch that spans several of them is still running. When
+multiple lanes have pending batches, the urgent lane is given
+the highest priority in the GPU streams. As a result, a long-
+running background lane batch does not starve an LM lane
+batch, and an LM lane batch does not delay an urgent chunk,
+ensuring low-latency inference for urgent chunks.
+VOXSERVE chooses the split offline. It profiles different
+splits at the expected backbone and codec batch sizes at the
+target load, as in Figure 3b, and serves with the split that
+gives the backbone the most throughput while the codec
+still keeps up. For codec-bound models, where no small
+partition keeps up with the backbone, this split gives the
+codec most of the SMs.
+The chosen split and the whole GPU are prepared at server
+
+===== PDF PAGE 6 =====
+startup, and VOXSERVE switches between them at runtime.
+Every per-step stage is built into an executable for each
+batch-size bucket and SM partition, so choosing SMs is just
+a matter of choosing which executable to launch. Decode
+steps and background batches run on the two parts of the
+split, while prefill and urgent batches are run on the whole
+GPU.
+3.2 Urgency-Aware Scheduling
+Urgency classes. A chunk is ready for codec inference
+once all of its tokens have been generated by the LM, and
+has a playback deadline dc, the time at which the audio
+delivered before it runs out (Equation 2). A ready chunk is
+urgent if it is its request’s first chunk or if dc−tnow <δu, a
+small margin (100 ms by default). All other ready chunks
+are background chunks.
+Urgent lane. Urgent chunks are launched as soon as they
+are ready. Whenever the urgent lane has no batch in flight,
+the scheduler puts all urgent chunks into one batch sorted by
+their deadlines. Since urgent chunks arrive one or a few at a
+time, the urgent lane has executables only for small batches
+(up to eight chunks in our implementation). It does not wait
+for a running background batch but runs on all SMs beside
+it at a higher stream priority, with its own input and output
+buffers and codec scratch state.
+Background batching within slack. The background
+lane trades the latency of chunks with slack for batch effi-
+ciency (O3). Leaving the codec partition idle while back-
+ground chunks accumulate into a batch costs little, since the
+backbone keeps nearly its full-GPU speed on its own parti-
+tion (O1). Once at least Bbackground chunks are ready, the
+scheduler launches them as one batch on the background
+lane, asynchronously to the LM, in deadline order and up
+to the largest prepared batch size. It launches a smaller
+batch early when the earliest deadline is approaching, or
+when the LM lane has nothing left to generate. A chunk still
+waiting when its deadline comes within δu becomes urgent
+and moves to the urgent lane.
+Batching also works for stateful codecs, which carry per-
+request state from one chunk to the next. VOXSERVE keeps
+each request’s codec state (convolution buffers, attention
+caches, vocoder overlap buffers) in a device-side slot, and a
+codec executable gathers the slots of its batch, decodes, and
+scatters the updated state back, so any requests can share
+a batch on either lane. The scheduler keeps each request’s
+chunks in order by dispatching its next chunk only after the
+previous one has finished.
+Deadline-aware prefill admission. Scheduling on the
+LM side is another lever on TTFA and SLO attainment. A
+prefill runs on the whole GPU and delays the next decode
+step of every running request, so admitting a new request
+early shortens its TTFA but can make the running ones
+miss their playback deadlines. VOXSERVE takes a deadline-
+aware approach. It estimates the slack of each running
+request’s next chunk, the time until its deadline minus the
+estimated time to generate and decode it, and defers a prefill,
+for at most 100 ms in a row, while the smallest slack is
+below the prefill’s estimated duration. As our ablation shows
+(§4.7), the admission policy trades load served within the
+SLO against graceful degradation beyond capacity.
+3.3 Scalability
+The SM-partitioning idea is orthogonal to the number of
+GPUs. Speech models are small enough (O1) that every
+GPU can fit a full copy of the backbone and the codec,
+so VOXSERVE does not shard weights across GPUs. It
+scales out by adding GPUs behind a shared front end, each
+with its own scheduler and engine. Each GPU takes one of
+three roles: (1) it runs both the LM backbone and the codec
+using the design described above; (2) it runs only the LM
+backbone; or (3) it runs only the codec. In a disaggregated
+setup, a codec, on a partition or a whole GPU, can serve the
+backbones of several GPUs.
+GPUs do not slow each other down, so the throughput of
+a placement (an assignment of roles to GPUs) can be com-
+puted from the throughput of each role measured on its own.
+A group of backbones that share one codec sustains the min-
+imum of (1) the codec’s throughput and (2) the sum of the
+individual backbones’ throughputs. This allows VOXSERVE
+to rank every placement and split without running them,
+based on which VOXSERVE decides the SM partitioning.
+3.4 Implementation
+VOXSERVE consists of a native Rust runtime, which serves
+requests, schedules, and does all per-step host work, and
+per-model Python programs, which load each model with
+PyTorch and build its stages into executables at startup.
+Because the host side is a native Rust runtime, host-side
+scheduling overhead is minimal and takes less than 0.1 ms at
+the median between inference engine execution steps. SM
+partitions are implemented with green contexts (NVIDIA,
+2026), and executables are CUDA graphs captured on each
+partition’s stream. The engine uses FlashInfer (Ye et al.,
+2025) attention, torch.compile, and manually imple-
+mented fused kernels for the backbone layers and the codec.
+Models with audio input, such as speech-to-speech models
+or models that clone a voice from a reference clip, run their
+speech encoder once per request before its prefill, on the
+whole GPU like prefill. The prefill executable then reads
+the encoded features from a device-side pool in place of
+token embeddings. A new model needs only its Python
+program, which declares its stages, buffers and per-request
+
+===== PDF PAGE 7 =====
+VoxServe SGLang-Omni vLLM-Omni M* Nari Labs
+SLO attainment (%) ↑
+100
+75
+50
+25
+0
+p99 TTFA (ms) ↓
+1000
+800
+600
+400
+200
+0
+TTFA target
+Goodput (req/s in SLO) ↑
+50
+40
+30
+20
+10
+0
+0 10 20 30 40 50
+Request rate (req/s)
+0 10 20 30 40 50
+Request rate (req/s)
+0 10 20 30 40 50
+Request rate (req/s)
+Figure 5. Serving performance for Qwen3-TTS on one H100 with LibriTTS workload. (Left) SLO attainment, the share of requests whose
+TTFA is at most 200 ms and whose playback never stalls, with a dotted line at 90%. (Middle) p99 TTFA, with the axis cut at 1 s and a
+dotted line at the 200 ms target. (Right) Goodput, the requests per second that meet the SLO, with the offered rate dotted. Lines pool three
+arrival seeds (median for p99), and bands show their range.
+codec state, and its host-side token logic.
+4 EVALUATION
+We answer the following questions in our evaluation:
+1. How much load can VOXSERVE serve within a stream-
+ing SLO compared with existing systems (§4.2)
+2. How does VOXSERVE’s performance generalize to
+other models (§4.3), larger scenarios (§4.4), different
+workload patterns (§4.5), and different GPU genera-
+tions (§4.6)
+3. How do the different mechanisms contribute to overall
+performance in VOXSERVE (§4.7)
+4.1 Setup
+Hardware and models. Unless noted, every run uses
+H100 80 GB (SXM) GPUs with 132 SMs, one GPU per
+server. The main experiments use Qwen3-TTS (1.7B) (Hu
+et al., 2026), the model with the most mature streaming
+support in the baseline systems. Its backbone generates 12.5
+audio tokens per second of audio, each of 16 codes, the
+first from the 1.7B LM and the other 15 from a small depth
+transformer, which we count as part of the backbone rather
+than the codec, and a Transformer and convolutional codec
+turns every 10 tokens into audio.
+To show generality, we also evaluate on two separate models
+with contrasting GPU utilization across the backbone and
+the codec: (§4.3). CosyVoice 3 (Du et al., 2025) pairs
+a smaller backbone (0.5B) with a heavier codec, a flow-
+matching Transformer followed by a HiFi-GAN vocoder,
+which dominates its GPU time. Higgs Audio v3 (Boson
+AI, 2026) pairs a larger backbone (4B), which dominates its
+GPU time, with a convolutional codec based on the DAC
+decoder.
+Furthermore, we run the same evaluation on B200 GPUs
+(§4.6), which have 148 SMs, to show how the performance
+generalizes to another hardware generation with a different
+number of SMs. Appendix B details the setup.
+Systems. We compare against vLLM-Omni (vLLM-Omni
+Team, 2025) (version 0.30.0), SGLang-Omni (SGLang-
+Omni Team, 2026) (version 0.1.8), M* (Jha et al., 2026)
+(commit b37552c) and the Nari Labs Qwen3-TTS en-
+gine (Nari Labs, 2026) (commit e8c5b2b). We configure
+vLLM-Omni and SGLang-Omni to run codec models with
+a chunk size of 10 tokens to align with VOXSERVE. We
+also increase the number of KV-cache pages of Nari Labs’
+engine from 256 to 1024 and run its balanced profile,
+which we found to achieve the best performance.
+For Qwen3-TTS, VOXSERVE runs with the 100/32 SM
+split, the urgent lane, background batches of at least B = 8
+chunks and deadline-aware prefill admission (§3.2). For
+CosyVoice 3 and Higgs Audio v3, it uses the 44/88 and
+100/32 splits, which give CosyVoice 3’s heavier codec most
+of the SMs, and the same B. For CosyVoice 3 and Higgs Au-
+dio v3, we compare only against vLLM-Omni and SGLang-
+Omni, because other systems do not support these models.
+Workload and metrics. We evaluate these systems with
+requests sampled from the test-clean split of LibriTTS (Zen
+et al., 2019) (4,837 utterances, 7.8 s of audio on average)
+to simulate realistic workload in production TTS serving
+systems (Appendix B). An open-loop client sends the speech
+generation requests in random order with Poisson arrivals,
+for 60 s per rate in steps of 2 req/s, and replays playback to
+detect stalls.
+A request meets the SLO if its TTFA is at most 200 ms and
+its playback never stalls (§2.2), and we count rejected or
+failed requests as misses. We report SLO attainment per
+rate and the SLO capacity, which is defined to be the highest
+
+===== PDF PAGE 8 =====
+rate before attainment falls below 90% or 99%, pooling
+the performance of three evaluations with different random
+seeds.
+We also evaluate with the Seed-TTS (Anastassiou et al.,
+2024) sentences of Nari Labs’ benchmark, which are shorter
+than LibriTTS utterances (4.7 s of audio on average), to
+show performance variation across workload patterns (§4.5).
+4.2 SLO Capacity
+Figure 5 compares the serving performance for Qwen3-
+TTS on one H100 with LibriTTS workload. VOXSERVE
+achieves the highest SLO capacity among the five systems.
+VOXSERVE can serve up to 48 req/s with SLO attainment
+threshold of 90% (left figure), which is 1.5×higher than
+the best baseline (SGLang-Omni at 32 req/s). At 99% at-
+tainment, VOXSERVE serves 44 req/s, against 18 for Nari
+Labs’ engine and 12 for SGLang-Omni and M*.
+While other systems like Nari Labs’ engine achieve com-
+parable TTFA as VOXSERVE at low request rate (middle
+figure), VOXSERVE can keep TTFA lower than 200ms even
+for higher request rate than others. SGLang-Omni’s p99
+TTFA fluctuates between rates because every few thousand
+requests, a full Python garbage collection stops one of its
+server processes for 0.5–0.8 s and delays the first audio of
+every request that arrives meanwhile.
+Nari Labs’ engine falls from 95–97% attainment at 22 req/s
+to 15–32% at 26 req/s because it completes at most about 25
+req/s. Beyond that rate, its p99 TTFA stays around 400 ms,
+as its round-robin scheduler gives the prefill of new requests
+a turn as often as the decode of running ones. First audio
+thus keeps arriving quickly, but most later chunks miss their
+playback deadlines, so the streams stall.
+Goodput (right figure) peaks at 47 req/s for VOXSERVE,
+against 30 for SGLang-Omni, 21 for Nari Labs’ engine, 13
+for M* and 6 for vLLM-Omni, and drops for every system
+once the offered load exceeds its capacity.
+4.3 Other Models
+Figure 6 compares the serving performance for CosyVoice 3
+and Higgs Audio v3 against vLLM-Omni and SGLang-
+Omni, which support these models. VOXSERVE serves
+CosyVoice 3 at 30 req/s at 90% attainment and 28 at 99%,
+while SGLang-Omni meets the SLO at no tested rate (Fig-
+ure 6). At 2 req/s, its p99 TTFA is already 363 ms and only
+69% of its requests meet the SLO.
+For Higgs Audio v3, VOXSERVE serves 32 req/s at 90%
+attainment and 28 at 99%, against 4 and 2 for SGLang-
+Omni. vLLM-Omni meets the SLO at no tested rate for
+either model. On CosyVoice 3, its codec stage crashes after
+33–50 requests at 2 req/s due to a bug in version 0.30.0.
+SLO attainment (%) ↑
+SLO attainment (%) ↑
+100
+50
+0
+VoxServe SGLang-Omni vLLM-Omni
+CosyVoice 3 (0.5B)
+CosyVoice 3 (0.5B)
+1000
+p99 TTFA (ms) ↓
+800
+600
+400
+200
+0
+vLLM-Omni:
+crashes
+0 10 20 30 40
+Higgs Audio v3 (4B)
+0 10 20 30 40
+Higgs Audio v3 (4B)
+100
+50
+p99 TTFA (ms) ↓
+0
+1000
+800
+600
+400
+200
+0
+0 10 20 30 40
+Request rate (req/s)
+0 10 20 30 40
+Request rate (req/s)
+Figure 6. Serving performance for CosyVoice 3 (0.5B) and Higgs
+Audio v3 (4B) on one H100 with LibriTTS workload. (Left) SLO
+attainment. (Right) p99 TTFA, with the axis cut at 1 s. Lines pool
+three arrival seeds.
+4.4 Scalability
+VOXSERVE’s design is agnostic to GPU count and is scal-
+able to distributed scenarios with multiple GPUs. Figure 7
+compares its SLO capacity on two and four GPUs with that
+of SGLang-Omni, which runs either replicas of the same
+engine in data parallel manner or its LM and codec stages
+on separate GPUs. VOXSERVE holds the SLO up to 100
+req/s at 90% attainment (92 at 99%) on two GPUs and 192
+(168) on four, about 2 and 4×its capacity on one GPU.
+SGLang-Omni scales best with pipeline replicas, which
+serve 56 (36) req/s on two GPUs and 112 (16) on four, so
+VOXSERVE serves 1.8 and 1.7×as much at 90% attain-
+ment. SGLang-Omni’s capacity at 99% attainment stays
+low because of its garbage-collection pauses (§4.2).
+With its LM and codec stages on separate GPUs, SGLang-
+Omni serves at most 12 req/s on two GPUs and 24 on four,
+because it relays each request’s codes to the codec GPU one
+decode step at a time, which limits one LM process to about
+20 req/s.
+4.5 Another Workload
+On the Seed-TTS sentences (Figure 8), VOXSERVE serves
+56 req/s at 90% attainment (48 at 99%), against 40 for
+SGLang-Omni, 32 for Nari Labs’ engine, 20 for M*, and 8
+for vLLM-Omni. These trends match the LibriTTS results
+(§4.2), with the systems in the same order and VOXSERVE
+serving 1.4×as much as the best baseline at 90% attain-
+
+===== PDF PAGE 9 =====
+SLO capacity (req/s) ↑
+100
+80
+60
+40
+20
+0
+100
+92
+192
+168
+56
+36
+112
+VoxServe SGLang-Omni ≥ 90% ≥ 99%
+2 GPUs
+4 GPUs
+200 150
+100
+50
+0
+Repl. Repl. 1/1
+Repl. Repl. 1/3 2/2 3/1
+Placement (replicas, or LM/codec GPUs)
+12 8
+16 8 8
+24 16 16 16
+Figure 7. SLO capacity of Qwen3-TTS on two and four H100s
+with LibriTTS workload. SGLang-Omni runs with replication
+or disaggregation of LM and codec stages onto separate GPUs
+(LM/codec GPUs). Solid bars give the highest rate at which 90%
+of requests meet the SLO, and hatched bars 99%.
+VoxServe
+SGLang-Omni
+SLO attainment (%) ↑
+100
+80
+60
+40
+20
+0
+vLLM-Omni
+M*
+1000
+p99 TTFA (ms) ↓
+800
+600
+400
+200
+0
+Nari Labs
+0 20 40 60 80
+Request rate (req/s)
+0 20 40 60 80
+Request rate (req/s)
+Figure 8. Serving performance for Qwen3-TTS on one H100 with
+Seed-TTS workload, one arrival seed per system.
+ment, which shows that its approach generalizes to another
+workload pattern.
+4.6 Another GPU
+The best SM split depends on the GPU, because the back-
+bone and the codec scale differently with SMs and memory
+bandwidth. We therefore also run Qwen3-TTS on B200,
+which has 148 SMs and 180 GB of HBM3e at up to 8 TB/s,
+2.4×the H100’s bandwidth. VOXSERVE chooses the split
+in the same way as H100 (§3.1).
+On B200, it runs an 84/64 split and serves 52 req/s at both
+90% and 99% attainment, against 30 and 10 for SGLang-
+Omni (Figure 9). As on the H100, VOXSERVE outperforms
+SGLang-Omni by 1.7×at 90% attainment, showing that its
+approach generalizes across GPU architectures.
+SLO attainment (%) ↑
+100
+80
+60
+40
+20
+0
+VoxServe SGLang-Omni
+1000
+p99 TTFA (ms) ↓
+800
+600
+400
+200
+0
+0 20 40 60
+Request rate (req/s)
+0 20 40 60
+Request rate (req/s)
+Figure 9. Serving performance for Qwen3-TTS on one B200 with
+LibriTTS workload. (Left) SLO attainment. (Right) p99 TTFA,
+with the axis cut at 1 s. Lines pool three arrival seeds.
+12
+Time-shared
++ codec stream
++ async lanes
++ compiled codec
++ fused LM
++ SM split, urgent lane
++ deadline admission
+8
+18
+14
+22
+18
+32
+26
+≥ 90%
+≥ 99%
+40
+38
+44
+40
+48
+44
+0 10 20 30 40 50
+SLO capacity (req/s, higher is better)
+Figure 10. Ablation on Qwen3-TTS, LibriTTS. SLO capacity
+(TTFA ≤ 200 ms, no stall) at 90% (solid) and 99% (hatched)
+attainment as VOXSERVE’s mechanisms are added one at a time to
+a synchronous loop that time-shares the GPU (three arrival seeds
+pooled per rate, rates in steps of 2 req/s).
+4.7 Ablation Study
+Component ablation Figure 10 adds VOXSERVE’s mech-
+anisms one at a time, starting from a synchronous loop that
+time-shares the GPU between the backbone and the codec,
+which holds the SLO capacity of 12 req/s. A second codec
+stream raises capacity to 18 req/s, asynchronous lanes with
+slack-based codec batching to 22, the compiled codec to
+32, and fused backbone kernels to 40. Splitting the SMs
+between the backbone and the codec, with the urgent lane
+for first chunks, raises capacity to 44 req/s (40 at 99%), and
+deadline-aware prefill admission (§3.2) to 48 (44).
+A synchronous design with the same kernels and admission,
+which issues backbone steps and codec calls from one host
+loop and runs the codec on a second stream, serves 38 req/s
+(30 at 99%).
+Prefill scheduling. Without deadline-aware admission,
+the LM lane admits each prefill as it arrives and decodes
+
+===== PDF PAGE 10 =====
+Prefill-first Deadline-aware Synchronous
+Completed (req/s) ↑
+50
+40
+30
+20
+10
+0
+SLO attainment (%) ↑
+100
+80
+60
+40
+20
+0
+30 35 40 45 50
+Request rate (req/s)
+30 35 40 45 50
+Request rate (req/s)
+Figure 11. Qwen3-TTS on one H100 with LibriTTS workload
+around and past capacity, with prefill-first admission, deadline-
+aware admission, and the synchronous design. (Left) Completed
+requests per second of wall time, including the time to finish re-
+quests still running when arrivals stop, with the offered rate dotted.
+(Right) SLO attainment.
+≥ 90% ≥ 99%
+60
+SLO capacity (req/s) ↑
+40
+20
+0
+16 24 32 40 48 56 all
+Codec SMs (of 132)
+Figure 12. Sensitivity of VOXSERVE to the SM split on Qwen3-
+TTS, LibriTTS, one H100. SLO capacity at 90% (solid) and 99%
+(dashed) attainment against the codec’s SMs (“all” shares the GPU
+without a split). The default is 32 SMs.
+running requests in arrival order. This prefill-first policy
+serves less load within the SLO but degrades gracefully past
+capacity (Figure 11). Its capacity is lower (44 vs. 48 req/s at
+90% attainment) because, when more requests are running
+than one decode batch holds, it leaves out the newest ones,
+which are still waiting for their first chunk. The deadline-
+aware policy decodes the requests with the least slack first,
+so new requests go ahead of ones that already have audio
+buffered. Past capacity, prefill-first admission keeps the
+backbone busy and still completes 48 req/s at a request rate
+of 52 req/s, so only TTFA grows. Deadline-aware admission
+instead finds every running request short on slack and defers
+each prefill for the full 100 ms, so it completes only 15
+req/s. Prefill-first admission therefore suits deployments
+that cannot shed or reroute excess load before it reaches the
+server.
+Sensitivity to SM split. Near its default, VOXSERVE is
+insensitive to the SM split (Figure 12). On one GPU, the
+default 100/32 serves 48 req/s at 90% attainment, and the
+splits from 108/24 to 76/56 serve 44–46. 116/16 leaves the
+codec with too few SMs and serves 34, and without a split
+VOXSERVE serves 42.
+5 RELATED WORK
+Multimodal model serving. LLM serving systems im-
+prove throughput and latency through KV cache manage-
+ment (Kwon et al., 2023; Zheng et al., 2024), disaggre-
+gation (Zhong et al., 2024) and operation-level optimiza-
+tions (Zhu et al., 2025). Multimodal serving systems place
+a model’s stages on separate resources. EPD (Singh et al.,
+2025) disaggregates encoding, prefill and decoding, and
+Cornserve (Chung et al., 2026) splits any-to-any mod-
+els into independently scaled components shared across
+applications. vLLM-Omni (vLLM-Omni Team, 2025)
+and SGLang-Omni (SGLang-Omni Team, 2026) extend
+their frameworks to omni-modal generation, and M* (Jha
+et al., 2026) executes each request as a walk through a
+dataflow graph of model components in one distributed
+runtime. vLLM-Omni, SGLang-Omni and M* also serve
+SpeechLMs, but as generic multi-stage models without
+speech-specific optimizations. These systems decide how
+stages are decomposed and placed; VOXSERVE decides,
+within one GPU, which resources each piece of SpeechLM
+work receives.
+Other work makes speech models cheaper to run through
+context compression (Liu et al., 2025), speculative decod-
+ing (Li et al., 2025) or low-rank approximation (Kamahori
+et al., 2025), which is complementary to VOXSERVE.
+SLO-aware scheduling. Andes (Liu et al., 2024) sched-
+ules text generation by quality of experience, pausing
+requests whose buffered text is ahead of the reader.
+LiveServe (Zhi et al., 2026) brings this idea to omni-modal
+models, prioritizing requests near a playback underrun or
+awaiting first audio and throttling well-buffered ones. The
+Nari Labs engine (Nari Labs, 2026) likewise runs first au-
+dio and near-deadline chunks first. In all of these, urgency
+orders work on the resources a stage already has; Horizon-
+Serve (Zhang & Yuan, 2026) additionally caps the back-
+bone’s SMs, sized at run time from memory-bandwidth
+pressure. VOXSERVE instead uses each chunk’s urgency to
+decide where it runs. Chunks with slack are batched late on
+a small SM partition, and urgent chunks run on the whole
+GPU while that partition is busy.
+
+===== PDF PAGE 11 =====
+6 CONCLUSION
+We presented VOXSERVE, a serving system for streaming
+SpeechLMs that allocates GPU resources according to the
+urgency of codec work. It batches non-urgent chunks on
+a small SM partition beside the backbone and runs urgent
+chunks on the whole GPU. Asynchronous lanes, SM par-
+titions selected among pre-captured CUDA graphs, and
+per-model programs on a native runtime let it serve architec-
+turally diverse SpeechLMs. On Qwen3-TTS, VOXSERVE
+sustains 1.5×the request rate of the best existing serving
+system at a 200 ms TTFA target without playback stalls, and
+it also outperforms existing systems on two other models.
+REFERENCES
+Agrawal, A., Kedia, N., Panwar, A., Mohan, J., Kwatra,
+N., Gulavani, B. S., Tumanov, A., and Ramjee, R. Tam-
+ing throughput-latency tradeoff in LLM inference with
+Sarathi-Serve. In 18th USENIX Symposium on Operat-
+ing Systems Design and Implementation (OSDI 24), pp.
+117–134, 2024.
+Anastassiou, P., Chen, J., Chen, J., Chen, Y., Chen, Z.,
+Chen, Z., Cong, J., Deng, L., Ding, C., Gao, L., Gong,
+M., Huang, P., Huang, Q., Huang, Z., Huo, Y., Jia, D., Li,
+C., Li, F., Li, H., Li, J., Li, X., Li, X., Liu, L., Liu, S.,
+Liu, S., Liu, X., Liu, Y., Liu, Z., Lu, L., Pan, J., Wang, X.,
+Wang, Y., Wang, Y., Wei, Z., Wu, J., Yao, C., Yang, Y.,
+Yi, Y., Zhang, J., Zhang, Q., Zhang, S., Zhang, W., Zhang,
+Y., Zhao, Z., Zhong, D., and Zhuang, X. Seed-TTS: A
+family of high-quality versatile speech generation models.
+arXiv preprint arXiv:2406.02430, 2024.
+Arora, S., Chang, K.-W., Chien, C.-M., Peng, Y., Wu, H.,
+Adi, Y., Dupoux, E., Lee, H.-y., Livescu, K., and Watan-
+abe, S. On the landscape of spoken language models: A
+comprehensive survey. Transactions on Machine Learn-
+ing Research, 2025.
+Boson AI. Higgs TTS 3: Conversational speech for voice
+AI from Boson AI. https://huggingface.co
+/bosonai/higgs-tts-3-4b, 2026. Accessed:
+2026-10-29.
+Canopy Labs. Towards Human-Sounding TTS. https:
+//web.archive.org/web/20250323021642
+/https://canopylabs.ai/model-releases,
+2025.
+Chung, J.-W., Ma, J. J., Ahn, J., Liang, Y., Jajoo, A., Lee,
+M., and Chowdhury, M. Cornserve: A distributed serving
+system for any-to-any multimodal models. In Proceed-
+ings of the ACM Conference on AI and Agentic Systems
+(CAIS), pp. 1316–1321, 2026.
+D´ efossez, A., Mazar´ e, L., Orsini, M., Royer, A., P´
+erez,
+P., J´ egou, H., Grave, E., and Zeghidour, N. Moshi:
+a speech-text foundation model for real-time dialogue.
+arXiv preprint arXiv:2410.00037, 2024.
+Du, Z., Wang, Y., Chen, Q., Shi, X., Lv, X., Zhao, T., Gao,
+Z., Yang, Y., Gao, C., Wang, H., Yu, F., Liu, H., Sheng, Z.,
+Gu, Y., Deng, C., Wang, W., Zhang, S., Yan, Z., and Zhou,
+J. CosyVoice 2: Scalable streaming speech synthesis with
+large language models. arXiv preprint arXiv:2412.10117,
+2024.
+Du, Z., Gao, C., Wang, Y., Yu, F., Zhao, T., Wang, H., Lv, X.,
+Wang, H., Ni, C., Shi, X., An, K., Yang, G., Li, Y., Chen,
+Y., Gao, Z., Chen, Q., Gu, Y., Chen, M., Chen, Y., Zhang,
+S., Wang, W., and Ye, J. CosyVoice 3: Towards in-the-
+wild speech generation via scaling-up and post-training.
+arXiv preprint arXiv:2505.17589, 2025.
+ElevenLabs. ElevenLabs documentation. https://el
+evenlabs.io/docs/overview/intro, 2025.
+Accessed: 2026-10-29.
+Ethiraj, V., David, A., Menon, S., and Vijay, D. Toward low-
+latency end-to-end voice agents for telecommunications
+using streaming ASR, quantized LLMs, and real-time
+TTS. arXiv preprint arXiv:2508.04721, 2025.
+Howard, A. How AI-powered testing enabled sub-second
+latency for Agentforce Voice. https://engineerin
+g.salesforce.com/how-ai-driven-testi
+ng-enabled-sub-second-latency-for-a
+gentforce-voice/, 2025. Accessed: 2026-10-29.
+Hu, H., Zhu, X., He, T., Guo, D., Zhang, B., Wang, X.,
+Guo, Z., Jiang, Z., Hao, H., Guo, Z., Zhang, X., Zhang,
+P., Yang, B., Xu, J., Zhou, J., and Lin, J. Qwen3-TTS
+technical report. arXiv preprint arXiv:2601.15621, 2026.
+Iribe, B., Kumar, A., and the Sesame team. Crossing the
+uncanny valley of conversational voice. https://ww
+w.sesame.com/journal/crossing-the-unc
+anny-valley-of-voice, 2025. Accessed: 2026-
+10-29.
+ITU-T. Recommendation G.114: One-way transmission
+time. https://www.itu.int/rec/T-REC-G.1
+14-200305-I, 2003. Accessed: 2026-10-29.
+Jha, A., Sagan, N., Kamahori, K., Sivgin, I., Sanda, R., Gao,
+S., Horowitz, M., Zettlemoyer, L., Hsu, O., Leskovec, J.,
+Kasikci, B., and Wang, S. M*: A modular, extensible,
+serving system for multimodal models. arXiv preprint
+arXiv:2606.12688, 2026.
+Kamahori, K., Kasai, J., Kojima, N., and Kasikci, B.
+LiteASR: Efficient automatic speech recognition with
+low-rank approximation. In Proceedings of the 2025
+
+===== PDF PAGE 12 =====
+Conference on Empirical Methods in Natural Language
+Processing, pp. 3430–3442, 2025.
+Kong, J., Kim, J., and Bae, J. HiFi-GAN: Generative ad-
+versarial networks for efficient and high fidelity speech
+synthesis. In Advances in Neural Information Processing
+Systems, volume 33, pp. 17022–17033, 2020.
+Kumar, R., Seetharaman, P., Luebs, A., Kumar, I., and Ku-
+mar, K. High-fidelity audio compression with improved
+RVQGAN. In Advances in Neural Information Process-
+ing Systems, volume 36, pp. 27980–27993, 2023.
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J., Zhang, H., and Stoica, I. Efficient
+memory management for large language model serving
+with PagedAttention. In Proceedings of the 29th Sympo-
+sium on Operating Systems Principles (SOSP), pp. 611–
+626, 2023.
+Li, B., Wang, H., Zhang, S., Guo, Y., and Yu, K. Fast and
+high-quality auto-regressive speech synthesis via spec-
+ulative decoding. In ICASSP 2025 – 2025 IEEE Inter-
+national Conference on Acoustics, Speech and Signal
+Processing (ICASSP), pp. 1–5, 2025.
+Liu, A. H., Tacnet, A., Ehrenberg, A., Lo, A., Sun, C.-
+Y., Lample, G., Lagarde, H., Delignon, J.-M., Kim, J.,
+Harvill, J., Chandu, K. R., Signoretti, L., Jennings, M.,
+von Platen, P., Muddireddy, P. R., Arora, R., Gandhi, S.,
+Humeau, S., Ghosh, S., Mishra, S., Phung, V., Bounhar,
+A., Rastogi, A., Sad´ e, A., Jeffares, A., Jiang, A., Cahill,
+A., Gavaudan, A., Sablayrolles, A., H´ eliou, A., You, A.,
+Bai, A., Zhao, A., Lenglemetz, A., Agarwal, A., Eliseev,
+A., Calvi, A., Majumdar, A., Fournier, A., Joosen, A.,
+Sooriyarachchi, A., Utkur, A. K., Bout, B., Rozi` ere, B.,
+De Monicault, B., Tibi, B., Yang, B., Cronj¨ ager, C., Lan-
+franchi, C., Chen, C., Barreau, C., Sautier, C., Courtot,
+C., Dabert, D., de las Casas, D., Demyanenko, E., Chane-
+Sane, E., Gottlob, E., Paquin, E., Goffinet, E., Niel, F.,
+Ahmed, F., Baldassarre, F., Berrada, G., Ecrepont, G.,
+Guinet, G., Hayes, G., Novikov, G., Pistilli, G., Kunsch,
+G., Martin, G., Raille, G., Dhanuka, G., Gupta, G., Zhou,
+H., Shah, H., McGovern, H., Thimonier, H., Mukherjee,
+I., Zhang, I., Sun, J., Ludziejewski, J., Rute, J., Dentan, J.,
+Studnia, J., Amar, J., Delas, J., Roberts, J. S., Tauran, J.,
+Yadav, K., Khandelwal, K., Tep, K., Jain, K., Aitchison,
+L., Fainsin, L., Blier, L., Zhao, L., Martin, L., Saulnier,
+L., Gao, L., Buyl, M., Sharma, M., Pellat, M., Prins, M.,
+Alexandre, M., Poir´ ee, M., Schmitt, M., Guillaumin, M.,
+Dinot, M., Futeral, M., Darrin, M., Augustin, M., Unsal,
+M., Chiquier, M., Biriuchinskii, M., Pham, M.-Q., Lica,
+M., Rivi` ere, M., Grinsztajn, N., Gupta, N., Bousquet,
+O., Duchenne, O., Wang, P., Jacob, P., Wambergue, P.,
+Kurylowicz, P., Pinel, P., Chagniot, P., Stock, P., Miło´ s, P.,
+Gupta, P., Agrawal, P., Torroba, Q., Ramrakhya, R., Isen-
+hour, R., Shah, R., Sauvestre, R., Soletskyi, R., Millner,
+R., Menneer, R., Vaze, S., Barry, S., Belkadi, S., Sub-
+ramanian, S., Cha, S., Verma, S., Waghjale, S., Gandhi,
+S., Lepage, S., Aithal, S., Antoniak, S., Vangani, T. K.,
+Le Scao, T., Cachet, T., Sorg, T. S., Lavril, T., Chabal,
+T., Foubert, T., Robert, T., Wang, T., Lawson, T., Bew-
+ley, T., Edwards, T., Wang, T., Jamil, U., Tomasini, U.,
+Nemychnikova, V., Nanda, V., Jouault, V., Maladi` ere, V.,
+Pfister, V., Richard, V., Bataev, V., Bouaziz, W., Li, W.-
+D., Havard, W., Marshall, W., Li, X., Guo, X., Yang, X.,
+Neuhaus, Y., El Ouahidi, Y., Bendou, Y., Wang, Y., Pan,
+Y., Ramzi, Z., and Xu, Z. Voxtral TTS. arXiv preprint
+arXiv:2603.25551, 2026.
+Liu, J., Chung, J.-W., Wu, Z., Lai, F., Lee, M., and Chowd-
+hury, M. Andes: Defining and enhancing quality-of-
+experience in LLM-based text streaming services. arXiv
+preprint arXiv:2404.16283, 2024.
+Liu, W., Chen, Q., Wang, W., Yang, G., Li, W., Fang, M.,
+Zuo, J., Yang, X., Jin, T., Xu, J., Liu, Z., Chen, Y., Bai,
+J., and Guo, Z. Speech token prediction via compressed-
+to-fine language modeling for speech generation. In Pro-
+ceedings of the 33rd ACM International Conference on
+Multimedia, pp. 10632–10641, 2025.
+Mousavi, P., Maimon, G., Moumen, A., Petermann, D., Shi,
+J., Wu, H., Yang, H., Kuznetsova, A., Ploujnikov, A.,
+Marxer, R., Ramabhadran, B., Elizalde, B., Lugosch, L.,
+Li, J., Subakan, C., Woodland, P., Kim, M., Lee, H.-y.,
+Watanabe, S., Adi, Y., and Ravanelli, M. Discrete audio
+tokens: More than a survey! Transactions on Machine
+Learning Research, 2025.
+Nari Labs. Pushing the Speed-Cost Frontier for Qwen3-
+TTS. https://narilabs.com/blog/qwen3-t
+ts-speed-cost-frontier/, 2026. Accessed:
+2026-10-29.
+NVIDIA. CUDA Driver API: Green Contexts. https:
+//docs.nvidia.com/cuda/cuda-driver-a
+pi/cuda_driver_api/group__CUDA__GREE
+N__CONTEXTS.html, 2026. Accessed: 2026-10-29.
+OpenAI. Introducing gpt-realtime and Realtime API updates
+for production voice agents. https://openai.com
+/index/introducing-gpt-realtime/, 2025.
+Accessed: 2026-10-29.
+´
+Patel, P., Choukse, E., Zhang, C., Shah, A., Goiri,
+I., Maleki,
+S., and Bianchini, R. Splitwise: Efficient generative LLM
+inference using phase splitting. In 2024 ACM/IEEE 51st
+Annual International Symposium on Computer Architec-
+ture (ISCA), pp. 118–132, 2024.
+
+===== PDF PAGE 13 =====
+Peng, J., Wang, Y., Fang, Y., Xi, Y., Li, X., Zhang, X., and
+Yu, K. A survey on speech large language models. arXiv
+preprint arXiv:2410.18908v4, 2025.
+Petra, T. and Limebear, J. Voice agent latency optimization:
+Step-by-step guide. https://elevenlabs.io/
+blog/voice-agent-latency-optimization,
+2026. Accessed: 2026-10-29.
+Resemble AI. Chatterbox TTS. https://huggingfac
+e.co/ResembleAI/chatterbox, 2025. Accessed:
+2026-10-29.
+SGLang-Omni Team. SGLang-Omni: High performance
+serving runtime for interactive super intelligence system.
+https://github.com/sgl-project/sglan
+g-omni, 2026. Accessed: 2026-10-29.
+Shao, W. and Lee, D. Engineering low-latency voice agents.
+https://sierra.ai/blog/voice-latency,
+2025. Accessed: 2026-10-29.
+Singh, G., Wang, X., Hu, Y., Yu, T. T. L., Xing, L., Jiang, W.,
+Wang, Z., Bai, X., Li, Y., Xiong, Y., Zhang, Y., and Fan, Z.
+Efficiently serving large multimodal models using EPD
+disaggregation. In Proceedings of the 42nd International
+Conference on Machine Learning (ICML), volume 267 of
+Proceedings of Machine Learning Research, pp. 55740–
+55756, 2025.
+Siperco, A. Alexa+ now fully available across Canada, free
+for Prime members. https://www.aboutamazon.
+com/news/devices/alexa-plus-canada-l
+aunch, 2025. Accessed: 2026-10-29.
+Siuzdak, H., Gr¨ otschla, F., and Lanzend¨ orfer, L. A. SNAC:
+Multi-scale neural audio codec. In Audio Imagination:
+NeurIPS 2024 Workshop AI-Driven Speech, Music, and
+Sound Generation, 2024.
+Staniszewski, M. ElevenLabs raises $180M Series C to be
+the voice of the digital world. https://elevenlabs
+.io/blog/series-c, 2025. Accessed: 2026-10-29.
+Stivers, T., Enfield, N. J., Brown, P., Englert, C., Hayashi,
+M., Heinemann, T., Hoymann, G., Rossano, F., de Ruiter,
+J. P., Yoon, K.-E., and Levinson, S. C. Universals and
+cultural variation in turn-taking in conversation. Pro-
+ceedings of the National Academy of Sciences, 106(26):
+10587–10592, 2009.
+Vaidya, N., Oh, F., and Comly, N. Optimizing inference
+on large language models with NVIDIA TensorRT-LLM,
+now publicly available. https://developer.nv
+idia.com/blog/optimizing-inference-o
+n-llms-with-tensorrt-llm-now-publicl
+y-available/, 2023. Accessed: 2026-10-29.
+vLLM-Omni Team. Announcing vLLM-Omni: Easy, fast,
+and cheap omni-modality model serving. https://
+vllm.ai/blog/2025-11-30-vllm-omni, 2025.
+Accessed: 2026-10-29.
+Wu, B., Yan, C., Hu, C., Yi, C., Feng, C., Tian, F., Shen,
+F., Yu, G., Zhang, H., Li, J., Chen, M., Liu, P., You, W.,
+Zhang, X. T., Li, X., Yang, X., Deng, Y., Huang, Y., Li,
+Y., Zhang, Y., You, Z., Li, B., Wan, C., Hu, H., Zhen, J.,
+Chen, S., Yuan, S., Zhang, X., Jiang, Y., Zhou, Y., Yang,
+Y., Li, B., Ma, B., Song, C., Pang, D., Hu, G., Sun, H.,
+An, K., Wang, N., Gao, S., Ji, W., Li, W., Sun, W., Wen,
+X., Ren, Y., Ma, Y., Lu, Y., Wang, B., Li, B., Miao, C.,
+Liu, C., Xu, C., Shi, D., Hu, D., Wu, D., Liu, E., Huang,
+G., Yan, G., Zhang, H., Nie, H., Jia, H., Zhou, H., Sun,
+J., Wu, J., Wu, J., Yang, J., Yang, J., Lin, J., Li, K., Yang,
+L., Shi, L., Zhou, L., Gu, L., Li, M., Li, M., Li, M., Wu,
+N., Han, Q., Tan, Q., Pang, S., Fan, S., Liu, S., Cao, T.,
+Lu, W., He, W., Xie, W., Zhao, X., Li, X., Yu, Y., Yang,
+Y., Liu, Y., Lu, Y., Wang, Y., Ding, Y., Liang, Y., Lu, Y.,
+Luo, Y., Yin, Y., Zhan, Y., Zhang, Y., Yang, Z., Zhang, Z.,
+Jiao, B., Jiang, D., Shum, H.-Y., Chen, J., Li, J., Zhang,
+X., and Zhu, Y. Step-Audio 2 technical report. arXiv
+preprint arXiv:2507.16632, 2025.
+Yao, R. Bringing state-of-the-art Gemini translation capa-
+bilities to Google Translate. https://blog.googl
+e/products-and-platforms/products/se
+arch/gemini-capabilities-translation
+-upgrades/, 2025. Accessed: 2026-10-29.
+Ye, Z., Chen, L., Lai, R., Lin, W., Zhang, Y., Wang, S., Chen,
+T., Kasikci, B., Grover, V., Krishnamurthy, A., and Ceze,
+L. FlashInfer: Efficient and customizable attention engine
+for LLM inference serving. In Proceedings of Machine
+Learning and Systems (MLSys), volume 7, 2025.
+Zeghidour, N., Kharitonov, E., Orsini, M., Volhejn, V.,
+de Marmiesse, G., Grave, E., P´ erez, P., Mazar´ e, L., and
+D´ efossez, A. Streaming sequence-to-sequence learn-
+ing with delayed streams modeling. arXiv preprint
+arXiv:2509.08753, 2025.
+Zen, H., Dang, V., Clark, R., Zhang, Y., Weiss, R. J., Jia,
+Y., Chen, Z., and Wu, Y. LibriTTS: A corpus derived
+from LibriSpeech for text-to-speech. In Proceedings of
+Interspeech 2019, pp. 1526–1530, 2019.
+Zeng, A., Du, Z., Liu, M., Wang, K., Jiang, S., Zhao, L.,
+Dong, Y., and Tang, J. GLM-4-Voice: Towards intelli-
+gent and human-like end-to-end spoken chatbot. arXiv
+preprint arXiv:2412.02612, 2024.
+Zhang, Y. and Yuan, D. HorizonServe: Coordinating request
+scheduling with GPU sharing for omni-model serving.
+arXiv preprint arXiv:2608.01785, 2026.
+
+===== PDF PAGE 14 =====
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Bar-
+rett, C., and Sheng, Y. SGLang: Efficient execution of
+structured language model programs. In Advances in
+Neural Information Processing Systems, volume 37, pp.
+62557–62583, 2024.
+Zhi, X., Yin, P., Guan, S., Zheng, C., Cheng, J., and Yan,
+X. LiveServe: Interaction-aware serving for real-time
+omni-modal LLMs. arXiv preprint arXiv:2606.22983,
+2026.
+Zhong, Y., Liu, S., Chen, J., Hu, J., Zhu, Y., Liu, X., Jin,
+X., and Zhang, H. DistServe: Disaggregating prefill and
+decoding for goodput-optimized large language model
+serving. In 18th USENIX Symposium on Operating Sys-
+tems Design and Implementation (OSDI 24), pp. 193–210,
+2024.
+Zhu, K., Gao, Y., Zhao, Y., Zhao, L., Zuo, G., Gu, Y., Xie,
+D., Tang, T., Xu, Q., Ye, Z., Kamahori, K., Lin, C.-Y.,
+Wang, Z., Wang, S., Krishnamurthy, A., and Kasikci,
+B. NanoFlow: Towards optimal large language model
+serving throughput. In 19th USENIX Symposium on Op-
+erating Systems Design and Implementation (OSDI 25),
+pp. 749–765, 2025.
+Zyphra Team. Beta Release of Zonos-v0.1. https://ww
+w.zyphra.com/our-work/beta-release-o
+f-zonos-v0-1, 2025. Accessed: 2026-10-29.
+AI USAGE DISCLOSURE
+We used Claude Code (Anthropic’s coding agent, with
+Claude Opus models) throughout this work. Under the
+authors’ direction, it implemented parts of the system, in-
+cluding model ports and kernels of the runtime; launched
+and monitored experiments; wrote the scripts that extract the
+data and plot the figures; and drafted and edited parts of the
+text. The authors designed the system and the experiments,
+reviewed the code, checked results against the raw logs, and
+take full responsibility for the content.
+A SUPPORTED MODELS
+Table 1 lists the SpeechLMs that VOXSERVE supports, and
+this section describes how each one maps onto the back-
+bone, codec and encoder stages of §2.1. All codecs produce
+24 kHz audio except where noted.
+Codebook-flattening models. Orpheus fine-tunes a
+Llama-3 3B backbone to emit the seven SNAC (Siuzdak
+et al., 2024) codes of each audio token as a single stream,
+one code per backbone step, so it needs no depth trans-
+former. Its codec decodes a sliding window of four audio
+tokens after every token (28 codes with an overlap of 21)
+and keeps no state between invocations. Each invocation is
+a few small convolutions, which makes Orpheus the most
+backbone-bound model we serve.
+Multi-head and delay-pattern models. Zonos predicts
+its nine DAC (Kumar et al., 2023) codebooks in parallel
+with nine output heads and staggers them with a delay pat-
+tern, which VOXSERVE reverts before decoding. Its prompt
+carries continuous conditioning features (speaker embed-
+ding, emotion, pitch and speaking rate) alongside token
+embeddings. The DAC decoder runs at 44.1 kHz on a 50-
+token window with a nine-token overlap, and its output is
+resampled to 24 kHz. Higgs Audio v3 also predicts its eight
+codebooks in parallel with a delay pattern, from one output
+head that shares its weights with the codebook embedding,
+and clones a voice from a reference clip encoded into the
+same codes. Its decoder is non-causal, so VOXSERVE de-
+codes 25-token chunks with 12 tokens of left context and 8
+tokens of look-ahead.
+Depth-transformer models. CSM and Qwen3-TTS pre-
+dict the first codebook of each token with the backbone and
+the remaining codebooks (31 and 15) with a small depth
+transformer that runs once per codebook inside every back-
+bone step. The depth transformer has its own short KV
+cache, which is reset every step, and its sampled codes are
+summed into the next backbone input. CSM decodes ten-
+token chunks with Mimi (D´ efossez et al., 2024) and applies
+an audio watermark. Qwen3-TTS decodes ten-token chunks
+with a causal Transformer-plus-convolution codec whose
+per-request state (a 72-token sliding-window attention cache,
+convolution caches for the pre-convolution, upsampling and
+decoder blocks, and a position offset) carries across chunks.
+Qwen3-TTS also supports input streaming, in which text
+tokens are injected into the backbone input as they arrive.
+Inline acoustic head. Voxtral-TTS emits one semantic and
+36 acoustic codes per token. Instead of a depth transformer,
+a small flow-matching head runs seven Euler steps with
+classifier-free guidance on the backbone’s hidden state to
+produce the acoustic codes, inside the backbone step. Its
+codec decodes 25-token chunks with 25 tokens of left con-
+text carried as state, and the first chunk is shortened to five
+tokens to reduce TTFA.
+Flow-matching codecs. CosyVoice 2, Chatterbox, GLM-
+4-Voice and Step-Audio 2 emit a single stream of seman-
+tic speech tokens from a small or medium backbone, and
+convert them to audio with a conditional flow-matching
+model followed by a HiFi-GAN vocoder (Kong et al., 2020).
+The flow model runs several denoising steps over a Trans-
+former and convolution estimator for every chunk, which
+makes these codecs far more expensive than the backbone
+
+===== PDF PAGE 15 =====
+Table 1. SpeechLMs supported by VOXSERVE. K: codes per audio token (codebooks). Chunk: tokens per codec invocation (in
+parentheses: audio duration).
+Model Backbone Codec Encoder K Tokens/s Chunk
+Orpheus 3B (Canopy Labs, 2025) 3B Llama SNAC (convolutional) – 7 82 28 (0.3 s)
+Zonos-v0.1 (Zyphra Team, 2025) 1.6B DAC (convolutional) – 9 86 50 (0.6 s)
+Higgs Audio v3 (Boson AI, 2026) 4B Qwen3 Higgs codec (DAC decoder) yes 8 25 45 (1.8 s)
+CSM 1B (Iribe et al., 2025) 1B + depth transformer Mimi (Transformer) – 32 12.5 10 (0.8 s)
+Qwen3-TTS (Hu et al., 2026) 1.7B Qwen3 + depth transformer Qwen3 codec (Transformer + conv.) – 16 12.5 10 (0.8 s)
+Voxtral-TTS (Liu et al., 2026) 4B Mistral Voxtral codec – 37 12.5 25 (2.0 s)
+CosyVoice 2 (Du et al., 2024) 0.5B Qwen2.5 Flow matching + HiFi-GAN yes 1 25 28 (1.1 s)
+CosyVoice 3 (Du et al., 2025) 0.5B Qwen2 Flow matching (DiT) + HiFi-GAN yes 1 25 30 (1.2 s)
+Chatterbox (Resemble AI, 2025) 0.5B Llama Flow matching + HiFi-GAN – 1 25 25 (1.0 s)
+GLM-4-Voice (Zeng et al., 2024) 9B GLM-4 Flow matching + HiFi-GAN yes 1 12.5 25 (2.0 s)
+Step-Audio 2 mini (Wu et al., 2025) 8B Flow matching + HiFi-GAN yes 1 25 28 (1.1 s)
+(over 90% of the GPU time when the two run one after
+the other). CosyVoice 2 and Step-Audio 2 carry streaming
+state across chunks (encoder and estimator attention and
+convolution caches, and vocoder overlap buffers), whereas
+Chatterbox and GLM-4-Voice decode each chunk indepen-
+dently. CosyVoice 3 replaces the estimator with a 22-block
+diffusion Transformer and clones a voice from a reference
+clip and its transcript. VOXSERVE decodes it in chunks of
+25 tokens, each becoming one block of the model’s block-
+causal flow, and runs its vocoder incrementally, carrying
+the source phase across chunks. GLM-4-Voice and Step-
+Audio 2 are speech-to-speech models: a speech encoder
+turns input audio into discrete tokens (GLM-4-Voice) or
+continuous features (Step-Audio 2) before prefill, and the
+backbone interleaves text and audio tokens in its output.
+Chatterbox applies an audio watermark.
+B EXPERIMENTAL SETUP
+This appendix describes how every run behind the numbers
+in the introduction, §2.3 and §4 was set up.
+Common setup. All runs use one node with four NVIDIA
+H100 80 GB HBM3 (SXM) GPUs, each with 132 SMs,
+driver 590.48.01. GPUs are allocated exclusively; a run
+gets one GPU (two or four for the multi-GPU runs) and, in
+most runs, 8–16 CPU cores and 96–192 GB of host memory.
+VOXSERVE runs its native (Rust) runtime with Python only
+for model loading, graph capture and request preprocessing,
+on PyTorch 2.8.0 with CUDA 12.8 and FlashInfer 0.2.11.
+The B200 runs of §4.6 use one GPU of a separate server.
+Weights and activations are BF16. Every stage is captured
+as a CUDA graph per batch size: decode and codec graphs
+at powers of two up to the maximum batch, urgent-lane
+graphs at batch 1, 2, 4 and 8, and prefill graphs for 256 to
+2048 tokens. Decode and codec graphs are captured once
+per split, prefill and urgent-lane graphs only on the whole
+GPU. For Qwen3-TTS on the 100/32 split, this gives 36
+graphs, captured in about three minutes at startup, most of
+it compiling the codec. The KV cache uses 64-token pages
+and up to 2048 tokens of context per request.
+Serving workload. All serving runs drive the server’s
+streaming endpoint with the same open-loop client. The
+LibriTTS runs use the normalized text of the 4,837 utter-
+ances of the LibriTTS test-clean split (Zen et al., 2019), of
+1–71 words and 18.7 on average. Each arrival seed draws its
+own order of the utterances as well as its own arrival times,
+and a discarded burst of 64 concurrent requests precedes
+each sweep. A sweep stops after a rate at which fewer than
+half of the requests receive audio within 1 s. Arrival times
+are drawn from a Poisson process with a fixed seed and kept
+on an absolute schedule, so a slow server does not lower
+the offered load. Each rate runs for a 60 s arrival window,
+after which the client waits until every request finishes or
+times out after 900 s. The rates of one sweep run back to
+back against the same server, after four warm-up requests
+that are not counted.
+Metrics. The client receives 16-bit PCM at 24 kHz and
+timestamps every network chunk. TTFA is the time from
+sending the request to receiving the first audio bytes, so it
+includes HTTP and queueing. The client models a player
+that starts at the first byte and pauses whenever the next
+audio has not arrived, and a request stalls if these pauses
+add up to 10 ms or more. A request meets the SLO if it
+completes, its TTFA is at most T (200, 250, 500 or 1000 ms;
+the paper uses 200 ms), and it does not stall. Rejected
+requests (SGLang-Omni returns HTTP 503 once its queue
+of 64 is full) and failed requests count as misses. Attainment
+and SLO capacity are as defined in §2.2, over the tested rates
+only.
+Baselines. vLLM-Omni 0.30.0 (vLLM 0.30.0) uses its
+shipped Qwen3-TTS deployment: Model Runner V2, asyn-
+chronous chunk streaming, the backbone and the codec
+as two stages on the same GPU with 30% of its memory
+each, max num seqs 64, codec batches of at most 4, and
+the same backbone sampling parameters as VOXSERVE.
+SGLang-Omni 0.1.8 (SGLang 0.5.21) uses its shipped
+Qwen3-TTS pipeline with max running requests
+and max queued requests of 64 and its default chunk
+ramp. Both frameworks run PyTorch 2.13 built for
+
+===== PDF PAGE 16 =====
+CUDA 13.0, with the CUDA 13.1 toolkit for their JIT ker-
+nels. M* runs from its main branch (commit b37552c)
+with mstar serve qwen3 tts 1p7b and its default
+configuration, which caps batches at 32 and splits the text
+into sentences on the server. The Nari Labs engine (com-
+mit e8c5b2b) is installed with its pinned dependencies
+and serves the model revision its benchmark reports use
+(0c0e305). Its balanced profile schedules round robin
+with stage batches of up to 64 and codec chunks of 4, 4, 8,
+16 and then 25 tokens; its ttfa profile schedules by dead-
+line (1 s lead) with batches of up to 32 and chunks of 1, 2, 4,
+8 and then 12 tokens. Both admit up to 128 active requests
+and reject further ones with HTTP 429. Both reserve a KV
+cache of 256 pages of 128 tokens and stop the engine with
+an error when it is exhausted. The balanced profile serves
+more load than the ttfa profile on the Seed-TTS sentences
+(32 vs. 20 req/s at 90% attainment), so §4 reports it.
+CosyVoice 3 and Higgs Audio v3. The runs of §4.3 use
+the checkpoints FunAudioLLM/Fun-CosyVoice3-
+0.5B-2512 (revision 29e01c4) and bosonai/
+higgs-tts-3-4b (revision 239f63f), with the same
+frameworks, client and workload as the Qwen3-TTS runs.
+Every request carries the same reference: LibriSpeech
+utterance 1272-135031-0017 (6.9 s, 16 kHz) as a base64
+WAV in ref audio and its transcript in ref text. Each
+model samples with its deployment’s default parameters.
+vLLM-Omni 0.30.0 runs CosyVoice 3 with its shipped
+cosyvoice3.yaml. For Higgs Audio v3, the default
+deployment is the high-throughput profile (higgs
+multimodal qwen3 high throughput.yaml).
+SGLang-Omni 0.1.8 runs both models with its default
+pipeline configurations, with no configuration file.

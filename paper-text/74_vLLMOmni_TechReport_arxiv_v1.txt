@@ -1,0 +1,1826 @@
+Source: 74_vLLMOmni_TechReport_arxiv_v1.pdf
+Pages: 34
+
+===== PDF PAGE 1 =====
+vLLM-Omni Technical Report:
+A Unified Serving Runtime for Omni-Modality Generation
+vLLM-Omni Team
+github.com/vllm-project/vllm-omni
+arXiv:2610.09307v1 [cs.DC] 7 Oct 2026
+Abstract
+Interaction with intelligent systems is rapidly expanding beyond text-centric chatbots
+and coding agents. Speech-native assistants, visual generation and editing, world-model
+environments, and robot action loops require models that emit text, audio, images, video,
+and actions. These models further differ in execution pattern: multi-stage autoregressive
+omni and TTS pipelines, iterative diffusion or flow-matching generators, and longer-
+lived world-model or robot loops that carry state across steps. As a result, serving is no
+longer a single text decode loop, but a heterogeneous multi-stage workflow with cross-
+stage transfer, streaming, and session-shaped interaction.
+Existing inference stacks are typically optimized for one architecture family at a time.
+LLM servers deepen autoregressive scheduling and KV management, while diffusion
+stacks deepen denoising and parallel generation. Neither provides a shared control plane
+for pipelines that emit speech, pixels, or actions through separate generators, so produc-
+tion deployments often fall back to ad-hoc composition across disjoint runtimes.
+We present vLLM-Omni, a unified serving runtime for omni-modality generation.
+vLLM-Omni organizes each workload as a multi-stage pipeline under a single orches-
+trator that admits requests, advances them across stages, and demultiplexes streaming
+outputs. Specialized engines and stage replicas provide compute; a connector carries
+heavy payloads on the data plane; and session-oriented control supports long-lived du-
+plex, world-model, and robot workloads on the same runtime.
+This technical report describes the architecture of vLLM-Omni: stage-level KV paths,
+replica pools, multi-hardware platforms, and an efficiency stack on top of the original
+stage-based design. OpenAI-compatible and OpenPI surfaces map these mechanisms
+onto omni, TTS, image and video generation, world-model, robot, and full-duplex work-
+loads. We evaluate the system against the public multimodal nightly CI on NVIDIA
+H100, using frozen nightly recipe results; the TTS and MiniCPM-o tables are mea-
+sured separately on H200 to compare default deployments with the fused single-stage
+Qwen3-TTS and MRv2 profiles. The campaign centers on Qwen3-Omni speech serv-
+ing with async-chunk and replica sweeps, and adds TTS, image and video diffusion,
+Cosmos3/MiniMax video cells, and MiniCPM-o duplex health metrics.
+2026 Q3 1
+
+===== PDF PAGE 2 =====
+vLLM-Omni Technical Report
+Contents
+1 Introduction 3
+2 vLLM-Omni System Architecture 4
+2.1 2.2 2.3 2.4 2.5 2.6 Overview . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4
+Entrypoint Design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 5
+Execution Engine . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 7
+Intermediate Data Management . . . . . . . . . . . . . . . . . . . . . . . . . . . . 9
+Connector . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 10
+Session-Oriented Control . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 11
+3 Platforms and Ecosystem 12
+3.1 Hardware Platforms . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12
+3.2 3.3 Efficiency Stack . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . Ecosystem and RL . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 13
+14
+4 Supported Models and API Interfaces 4.1 API Interfaces . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15
+15
+4.2 4.1.1 OpenAI-Compatible APIs . . . . . . . . . . . . . . . . . . . . . . . . . . 4.1.2 Robot Serving . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . Supported Model Families . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4.2.1 Autoregressive Omni . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4.2.2 Speech Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 4.2.3 Diffusion Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15
+16
+17
+18
+19
+20
+4.2.4 World Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21
+4.2.5 4.2.6 VLA and Robot Policy . . . . . . . . . . . . . . . . . . . . . . . . . . . . Full-Duplex . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21
+22
+5 Evaluation 22
+5.1 5.2 5.3 5.4 5.5 Experimental Setup . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . Qwen3-Omni Serving . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . TTS Serving . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . Image Generation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . Video and World Models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 22
+23
+25
+27
+28
+5.6 Full Duplex . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 29
+6 Related Work 29
+7 Conclusion 30
+8 Contributions 30
+2
+
+===== PDF PAGE 3 =====
+vLLM-Omni Technical Report
+1 Introduction
+Generative-model serving now spans several execution patterns beyond autoregressive text decod-
+ing [1–3]. Omni-modality models take mixed text, audio, image, and video inputs and produce
+text and speech within one model family [4–6]. Dedicated text-to-speech (TTS) models focus on
+high-quality and often streaming speech synthesis from text or LLM outputs [7–9]. Visual genera-
+tion models synthesize or edit images and videos with diffusion-style or hybrid generators [10–12].
+World foundation models predict future world states as video conditioned on past observations [13].
+Vision–language–action (VLA) models map perception and language to robot actions [14, 15]. Fig-
+ure 1 maps these model families to the serving scope considered in this report.
+These model families differ not only in modality, but also in execution pattern. Omni models often
+run a multi-stage autoregressive (AR) pipeline in which a thinker stage generates text or intermedi-
+ate representations, a talker stage emits speech codecs, and a decoder reconstructs waveforms [4, 5].
+TTS systems typically couple an AR or LLM-based codec predictor with a flow-matching or vocoder
+stage, and they are frequently served with chunked streaming for low first-packet latency [8, 9]. Im-
+age and video generators usually iterate a diffusion transformer (DiT) or flow-matching denoiser
+over many steps, sometimes after an AR or multimodal understanding front-end [16, 10, 11]. World
+models generate future video from past frames and text or action conditions; in long rollouts, previ-
+ously predicted frames become the conditioning context for later steps [13]. VLA policies repeatedly
+map observations and instructions to action chunks, often through a vision–language backbone fol-
+lowed by an action head or diffusion action module [14, 15]. From a systems perspective, these
+workloads no longer resemble a single text decode loop. Execution may span heterogeneous stages
+with different batching and memory behavior, while input–output connectivity is also more diverse:
+a world-model step may feed predicted video back as the next observation, a duplex speech agent
+may keep accepting audio while producing speech, and a robot loop may stream actions against a
+continuously updating sensory context.
+This diversity creates a serving problem that single-paradigm inference stacks do not cover cleanly.
+LLM serving systems such as vLLM and SGLang excel at autoregressive decoding, KV-cache man-
+agement, and continuous batching for text [17, 18], and in many cases they also support multi-
+modal input. They are not, however, designed as a native runtime for multi-stage pipelines that emit
+speech, pixels, or actions through separate generators. Diffusion-oriented stacks optimize denoising,
+caching, and parallelism for DiT workloads [19, 20], yet they do not provide a shared control plane
+for AR stages, cross-stage transfer, or session-oriented interaction. Deploying these components as
+disjoint services duplicates admission and lifecycle logic and prevents stage-level streaming and KV
+transfer from being managed as one request.
+The original vLLM-Omni system introduced a stage graph, disaggregated engines, and connector-
+backed transfer for any-to-any models [21]. SGLang-Omni and M* independently explore stage-
+oriented and graph-walk execution for composite models [22, 23]. This report describes the architec-
+ture of vLLM-Omni: it retains the stage abstraction while making orchestration, streaming progress,
+replica pools, intermediate-data movement, and sessions explicit runtime concerns. A stage owns
+one model component, one execution engine, and a resource budget; the orchestrator owns request
+admission, cross-stage advancement, and client-visible progress. This split allows omni, TTS, diffu-
+sion, world-model, and robot workloads to share the same runtime machinery while still specializing
+compute inside each stage.
+Around that control plane, vLLM-Omni adds the modules needed for online multimodal serv-
+ing: specialized engines and stage replicas, intermediate-data management for hidden states, codec
+codes, latents, and KV blocks, a connector transport for those payloads, and session-oriented con-
+trol for long-lived duplex, world-model, and robot loops. Streaming input and output are treated as
+request progress on the orchestrator; sessions extend the same machinery when interaction outlives
+a single generate. Section 2 develops these pieces in detail.
+To summarize, this report makes the following contributions:
+1. We present the system architecture of vLLM-Omni as a multi-stage serving framework centered
+on the orchestrator, covering execution engines, intermediate-data management, the connector,
+and session-oriented control.
+3
+
+===== PDF PAGE 4 =====
+vLLM-Omni Technical Report
+Application Scenarios
+Speech Assistants Image / Video Gen. World Models Robot Action
+Serving scope
+Model Workloads
+AR Omni / TTS
+thinker →talker →wav
+DiT / Hybrid
+(AR →) DiT denoise
+World Session
+predict →recondition
+VLA / Policy
+obs →action chunks
+Stage Graph vLLM-Omni Unified Runtime
+OpenAI-compatible APIs OpenPI
+Figure 1: Scope map from application scenarios to the multi-stage model families and serving sur-
+faces considered by vLLM-Omni.
+2. We describe platform and ecosystem support, including multi-hardware backends, the efficiency
+stack, and training–serving integration such as RL handoff.
+3. We map OpenAI-compatible and OpenPI serving interfaces onto supported model families across
+omni, TTS, diffusion, world-model, VLA, and full-duplex workloads.
+4. We report a systems evaluation drawn from the public multimodal nightly CI on NVIDIA H100
+(with the TTS and MiniCPM-o tables measured on H200), centered on Qwen3-Omni speech
+serving with async-chunk and replica sweeps, together with TTS, image/video diffusion, Cos-
+mos3/MiniMax video cells, and MiniCPM-o duplex health metrics.
+2 vLLM-Omni System Architecture
+2.1 Overview
+vLLM-Omni is organized as a multi-stage serving framework rather than as a single generation en-
+gine with modality plugins. A stage binds one model component to one execution engine and an ex-
+plicit resource budget. Stages exchange typed intermediate state (hidden states, codec codes, latents,
+packed KV blocks, and related tensors) and may be co-located or disaggregated across processes,
+devices, and hosts. Above the stages, a single orchestrator owns request admission, cross-stage ad-
+vancement, client-visible progress, and completion. Figure 2 places these pieces in one view and
+marks where the remainder of this section expands them.
+The architectural split is intentional. The orchestrator decides which stage runs next, which replica
+receives the work, and when a result is client-visible versus a stage handoff. It does not schedule
+tokens inside a stage, manage paged KV, denoise diffusion steps, or move large tensors. Those
+concerns stay with execution engines, intermediate-data management, and OmniConnector. This
+boundary lets omni, TTS, diffusion, world-model, and robot pipelines share one progress machine
+while specializing compute per stage.
+Configuration Composition. Deployments are assembled from three layers. A pipeline registry
+maps each supported model_type to a pipeline that declares logical stages, default engines, and
+bridge processors. A deploy overlay specializes placement, connector choice, streaming edges,
+sampling defaults, and hardware overrides without rewriting the pipeline. An optional parallel strat-
+egy expands tensor-parallel, data-parallel, and stage-replica axes into concrete device layouts. En-
+trypoints resolve these layers through one factory path, so chat, speech, diffusion, and robot de-
+4
+
+===== PDF PAGE 5 =====
+vLLM-Omni Technical Report
+OpenAI / WebSocket OpenPI / Omni API
+Entrypoint
+AsyncOmni
+request_queue
+output_queue
+AsyncOmni Engine
+admit / abort
+client output demux
+Control plane: Orchestrator
+Admit Advance Stream Complete
+Session: lifecycle·state continuity·concurrent I/O
+Execution stages
+Stage 0 Stage 1 Stage 2
+OmniConnector
+Figure 2: System overview of vLLM-Omni: APIs enter through AsyncOmni and its engine facade,
+the orchestrator advances stages (with optional session control), and OmniConnector carries inter-
+stage payloads.
+ployments share the same composition rule while keeping model topology separate from cluster
+placement.
+Module Map. The rest of this section follows the modules in Figure 2. Section 2.2 covers en-
+trypoint design and the orchestrator, including streaming as request progress. Section 2.3 covers
+execution engines and stage replicas. Sections 2.4 and 2.5 cover intermediate-data management and
+the connector transport. Section 2.6 covers session-oriented control as an extension of the same
+control plane for long-lived interaction, not as a second runtime.
+2.2 Entrypoint Design
+Multi-stage omni pipelines need one place where requests are admitted, progressed, and observed by
+clients. Without that control plane, each API surface tends to reinvent stage routing, partial-output
+delivery, and cancellation. vLLM-Omni therefore centers the framework on an orchestrator and
+separates client-facing I/O from stage execution. Entrypoints translate external calls into engine re-
+quests. The orchestrator owns request state, logical stage advancement, and the distinction between
+outputs destined for clients and payloads destined for downstream stages. Streaming is handled here
+as part of request progress, not as a parallel serving stack.
+Framework Boundary. The orchestrator decides which stage should run next for a request, which
+replica receives that work, and when a client-visible output or a stage handoff is warranted. It does
+not schedule tokens inside a stage, manage paged KV, denoise diffusion steps, or copy large tensors
+between workers. Those concerns remain with execution engines and with OmniConnector (Sec-
+tions 2.3 and 2.5). Stage 0 tokenization and multimodal preprocessing also stay off the orchestrator
+5
+
+===== PDF PAGE 6 =====
+vLLM-Omni Technical Report
+1
+2
+3
+4
+add_request / streaming_update
+create OrchestratorRequestState
+submit Stage 0
+poll stage outputs
+emit check
+no
+client output more stages?
+yes
+async_chunk
+batch
+done
+final-output set done →cleanup
+Figure 3: Orchestrator request flow: admit, poll, then branch to client delivery or stage advancement
+(async_chunkor batch).
+loop: the entrypoint builds a ready engine request before admission, so the control loop admits
+runnable work rather than parsing prompts. As a result, new modalities can be added by introducing
+stages, engines, or connectors without forking a second request-progress machine.
+Request Admission. vLLM-Omni exposes two programmatic entrypoints that share one engine
+stack: a synchronous offline path and an asynchronous online path used by production servers.
+OpenAI-compatible HTTP and WebSocket services, together with OpenPI robot serving, are thin
+adapters over the asynchronous path. They decode protocol messages into engine requests and
+relay streamed engine outputs to clients. Protocol schemas are deferred to Section 4.1. Archi-
+tecturally, all surfaces converge on one path: AsyncOmni and its engine facade (request_queue
+/ output_queue, admit/abort, and client-output demultiplexing), the orchestrator, and per-stage
+pools shown in Figure 2. This convergence allows chat, speech, video, and robot workloads to
+reuse the same advancement and streaming machinery. AsyncOmni also exposes pause/resume and
+sleep/wake on AR stages so operators can suspend serving without tearing down the orchestrator or
+reloading pipelines, which complements the train–serve sleep path in Section 3.2.
+Control-Plane State. The orchestrator runs on a dedicated control loop and keeps per-request
+state for every active request. That state records the pipeline endpoints, per-stage sampling config-
+uration, sticky stage-submit watermarks, and bookkeeping for resumable streaming. Completion is
+modality-set completion rather than arrival at a single sink stage. Each request carries a final-output
+stage set, and the request finishes only when every stage in that set has finished. An omni speech re-
+quest can therefore continue streaming thinker text while waveform reconstruction is still producing
+audio, and become complete only after both modalities have drained. Prefill–decode overlays addi-
+tionally retain transfer identifiers and multimodal side outputs on this state so that decode stages can
+resume without reconstructing the request through the client API (Section 2.4). Entrypoints keep a
+separate client-side record for per-request output queues and metrics; that record is not a substitute
+for orchestrator state.
+Advancement Loop. Upon admission, the orchestrator submits the request to stage 0 through the
+stage pool and then polls stage outputs. An event-driven variant of this loop wakes on stage output
+instead of polling on a timer. It is the default for the two-stage Qwen3-TTS pipeline and opt-in
+elsewhere. Each polled result is routed along one or both of two paths (Figure 3).
+The first path is client delivery. Any stage marked as client-emitting may produce an incremental
+output for the entrypoint. Multiple stages may emit concurrently, so partial results can reach users
+without requiring the entire pipeline to drain. The second path is stage advancement. In the batch
+path, the orchestrator constructs the next-stage request after an upstream stage finishes, or after a
+streaming segment finishes when the bridge needs earlier handoff, and submits it to a sticky down-
+stream replica. In the chunked path described below, downstream stages are pre-warmed and heavy
+payloads move on the connector data plane, so the orchestrator suppresses a redundant control-plane
+forward for those edges. Replica selection itself is delegated to the StagePool: sticky affinity pre-
+6
+
+===== PDF PAGE 7 =====
+vLLM-Omni Technical Report
+serves streaming updates and in-stage KV locality, while unbound requests follow the pool’s load-
+balancing policy (Section 2.3). Abort and cancellation reverse the same path. An entrypoint abort
+becomes an orchestrator abort that releases replica bindings and clears request state, so stranded
+stage work does not continue after the client has left.
+Inter-Stage Chunk Streaming. Many multi-stage pipelines do not need a complete upstream se-
+quence before downstream computation can begin. Speech and omni pipelines are representative:
+waveform or codec decoding can start as soon as early frames arrive. vLLM-Omni supports this
+overlap with async_chunk. When the mode is enabled, the orchestrator pre-submits placeholder
+requests on chunk-receiving stages so that workers can begin receiving immediately. As the up-
+stream stage produces tokens or codec frames, workers publish chunks through the connector and
+stage-specific chunk processors. Downstream engines therefore decode in parallel with upstream
+generation, which is the primary mechanism for reducing time to first audio packet. For those edges
+the orchestrator retains lifecycle ownership (admission, affinity, abort, and completion) but does not
+re-issue a full control-plane forward for every chunk. The batch full-payload path remains available
+for pipelines that prefer coarser handoffs. vLLM-Omni does not force every edge to stream; the
+pipeline configuration selects the transfer mode per edge.
+Client-Side Streaming as Request Progress. Client streaming is likewise modeled as request
+progress rather than as an out-of-band channel. This is the one-shot streaming contract: input chunks
+and output deltas share a single request identity from admission to completion. For streaming input,
+the entrypoint submits the first chunk as a resumable stage 0 request. Subsequent chunks arrive as
+streaming updates on the same request identity. An end-of-stream update clears the resumable flag
+and terminates further appends. Unknown-id updates are dropped, so a late chunk cannot resurrect
+an aborted or unadmitted request. The orchestrator tracks segment boundaries and the raw tokens
+required by stage bridges, because processed stage outputs alone may discard information needed
+for the next handoff. For streaming output, any client-emitting stage can yield incremental outputs.
+The entrypoint demultiplexes them onto per-request queues and yields them to adapters, so TTS,
+speech, and video serving share the same delivery path. Stage transfer never returns through the
+client API; adapters observe only client-emitting stages.
+Some diffusion workloads further accept a prompt update while generation is already running. The
+entrypoint exposes this as an interaction submission on an active request, and the orchestrator for-
+wards the event to stage 0 through the stage pool. That path still lives inside one request’s progress
+model. When interaction must outlive a single generate—full-duplex speech, world-model rollouts,
+or robot loops—vLLM-Omni adds session identity, retention, and admission on top of these same
+streaming hooks (Section 2.6).
+2.3 Execution Engine
+A multi-stage pipeline becomes executable only once each stage is bound to a compute engine
+and, when necessary, replicated for capacity. Omni pipelines mix autoregressive decoding, non-
+autoregressive tensor generation, and iterative diffusion. These paradigms impose incompatible
+scheduler assumptions if forced into one worker. vLLM-Omni therefore specializes engines by
+stage type and scales each logical stage through an independent replica pool (Figure 4).
+Autoregressive and Generation Engines. Non-diffusion stages reuse the worker and scheduler
+stack of vLLM [17], extended with Omni-specific runners and output processors. Two worker
+roles cover the dominant non-diffusion patterns. An autoregressive worker executes thinker- and
+talker-style stages with continuous batching, token sampling, and KV-cache management, and can
+export hidden states or pooled tensors as cross-stage artifacts. A generation worker executes non-
+autoregressive codec or waveform stages such as code-to-wav: it returns tensor outputs for down-
+stream stages or clients rather than vocabulary logits. Both roles can refresh stage inputs from
+upstream state on each iteration, which is common when a talker repeatedly concatenates thinker
+context. Each stage selects its model runner independently, using either the vLLM V1 runner or
+the experimental Model Runner V2 (MRv2), so a single pipeline can mix V1 and MRv2 stages.
+MRv2 stages keep per-request sampling and generation state on the device, replay FULL CUDA
+graphs that can also cover declared tensor-only auxiliary outputs, and expose opt-in model hooks
+for custom sampling and for passing sampled-token embeddings to the next stage. On CUDA, the
+7
+
+===== PDF PAGE 8 =====
+vLLM-Omni Technical Report
+AsyncOmni Orchestrator submit / sticky bind / load-balance
+Stage 0 (AR)
+StagePool
+Stage 1 (AR)
+StagePool
+Stage 2 (Gen)
+StagePool
+Client 0
+Client 0 Client 1
+Client 0
+1 replica
+2 replicas
+1 replica
+EngineCore
+EngineCore
+EngineCore
+Engine 0
+Engine 0 Engine 1
+Engine 0
++ TP / EP
+independent
+e.g. code2wav
+Optional Omni DP Coordinator — cross-host replica membership
+Figure 4: Per-stage columns stack a StagePool (clients) over EngineCore replicas; Stage 1 shows
+scale-out. Sticky affinity is the vertical client–engine pairing. Optional Omni DP Coordinator covers
+cross-host membership.
+default Qwen3-TTS deployment selects MRv2, while Qwen3-Omni, MiniCPM-o 4.5 turn mode,
+Higgs Audio v3, MOSS-TTS-Local, and CosyVoice3 use V1 by default and offer opt-in MRv2 pro-
+files, and non-CUDA platforms remain on V1. Concrete workers are selected by the active hardware
+platform, so CUDA, ROCm, Ascend NPU, and related backends share the same stage contract while
+swapping kernels and process launchers (Section 3.1).
+Diffusion Engine. Diffusion stages run a dedicated engine organized around request admission,
+model execution, and optional step-level control. A scheduler decides when a diffusion job may en-
+ter execution; the engine then drives DiT or flow-matching denoising for the bound pipeline. Com-
+patible jobs may share a batch, and selected pipelines further support continuous batching across
+denoising steps rather than one-job-at-a-time execution. When streaming frames or mid-request
+cancellation are required, individual denoising steps become schedulable units. Where the model
+needs durable attention state, the diffusion scheduler can own a paged KV pool on the worker in-
+stead of leaving cache layout entirely to pipeline-local code (Section 2.4). Accelerations such as
+TeaCache and Cache-DiT, sequence or CFG parallelism, and transformer offload or quantization at-
+tach inside this engine rather than in the orchestrator (Section 3.2). Diffusion-specific optimizations
+therefore do not leak into AR stage scheduling, while diffusion stages still participate in the same
+orchestrator control plane.
+AR–Diffusion Backend. A subset of world-model pipelines needs diffusion-style execution to-
+gether with cross-request paged attention state. For these workloads, vLLM-Omni provides an
+AR–diffusion backend that extends the diffusion engine with a runner-local paged KV pool built
+on vLLM’s block manager. The backend retains session-scoped KV across chunked rollouts inside
+one model instance, unlike a default diffusion stage that treats each request as an independent de-
+noising job. This backend is optional and currently oriented toward AR–DiT world-model serving,
+including realtime tick-style sessions that keep the stage warm across interaction steps. It does not
+replace cross-stage AR-to-DiT KV transfer between separately deployed AR and diffusion stages
+(Section 2.4).
+Stage Replication and Parallel Composition. Capacity scaling inside a stage is handled by a
+StagePool. Each logical stage owns exactly one pool; the pool may contain multiple replica en-
+gines. The pool binds a request to a replica with sticky affinity so that streaming updates, multi-turn
+8
+
+===== PDF PAGE 9 =====
+vLLM-Omni Technical Report
+Hidden states
+activations /
+embeddings
+Thinker→Talker
+async_chunk
+Codec codes
+RVQ / discrete
+audio tokens
+Talker→Code2Wav
+chunk + context
+KV blocks
+paged K/V
+block table
+PD / AR→DiT
+KV transfer
+Latents
+DiT / VAE
+tensors
+DiT→VAE
+stage output
+OmniConnector
+Figure 5: Four inter-stage payload kinds over OmniConnector.
+appends, and in-stage KV locality remain on the same replica. Across unbound requests, the pool
+applies a load-balancing policy such as round-robin or least queue length. Replicas are independent
+engine instances and do not share a collective world across the pool. Tensor parallel, data parallel,
+pipeline parallel, and expert parallel degrees are applied inside each replica. A composable strat-
+egy overlay can declare these intra-replica axes together with a stage-replica count, after which the
+pool owns replica membership and routing. Remote workers attach through the distributed coor-
+dinator when stages are placed across hosts. Process launchers such as Ray remain an orthogonal
+mechanism inside a replica and are not a substitute for stage-level replication.
+2.4 Intermediate Data Management
+Disaggregated stages must exchange typed intermediate state without shipping every tensor through
+the orchestrator process. That state is broader than attention KV. Qwen3-Omni is representative: the
+thinker exports hidden states and embeddings to the talker; the talker exports discrete codec codes
+to the vocoder. Diffusion pipelines add latents between DiT and VAE stages. Prefill–decode and
+AR-to-DiT edges additionally move paged KV blocks extracted from a stage’s block table. vLLM-
+Omni therefore treats intermediate-data management as the discipline of what each edge carries and
+when it becomes available, while OmniConnector (Section 2.5) supplies the transport that moves the
+bytes (Figure 5).
+Payload Kinds. Inter-stage outputs are typed payloads assembled by stage runners and bridge
+processors, not opaque blobs. The dominant kinds are:
+1. Hidden states and embeddings condition a downstream AR stage. On Qwen3-Omni, the
+thinker→talker edge carries selected-layer hidden states, prompt embeddings, and TTS special
+embeddings, together with token-id metadata used to size the talker prompt.
+2. Codec codes (for example RVQ rows) feed a generation-stage vocoder. The talker→code2wav
+edge publishes codes.audio with chunk-boundary metadata such as left-context size and fin-
+ished flags.
+3. Paged KV blocks move on prefill–decode and AR→DiT edges as key/value tensors extracted
+from vLLM’s paged block table. These are attention-cache blocks, not hidden-state activations.
+4. Latents and multimodal tensors move on diffusion and world-model edges (DiT/VAE latents
+and related side tensors that are neither AR activations nor KV blocks).
+Client-visible outputs are partitioned from inter-stage payloads so that adapters see only stages
+marked as client-emitting. Bridge processors decide how each edge packs its payload (chunked
+versus full) and what placeholder the orchestrator may submit on the control plane.
+Transfer Modes. Two delivery modes cover most pipelines. Under async_chunk, producers pub-
+lish payload chunks as soon as tokens or frames are ready; consumers are pre-warmed and receive
+on the connector data plane while upstream generation continues. Under full-payload transfer, the
+producer accumulates until the stage finishes, then publishes once; the consumer may wait behind a
+scheduling gate until the payload arrives. Both modes use the same connector put/get surface. They
+differ in lifecycle and in how much control-plane forwarding the orchestrator suppresses for that
+edge. Speech defaults lean on chunking so waveform decoding overlaps codec prediction; coarser
+9
+
+===== PDF PAGE 10 =====
+vLLM-Omni Technical Report
+pipelines keep the batch path. On some TTS paths, an adaptive chunk ramp further adjusts chunk
+size from downstream buffer feedback rather than fixing one watermark for the whole utterance.
+KV as a Specialized Payload. KV movement reuses the connector fabric but follows a dedicated
+manager rather than the hidden-state/codec chunk path. For prefill–decode disaggregation, adja-
+cent AR stages are marked producer and consumer under a KV-transfer connector such as Moon-
+cake [24, 25]. The orchestrator injects remote bootstrap and request identifiers into decode sam-
+pling parameters, and retains multimodal side outputs that must survive the handoff so omni PD is
+not text-only. For AR→DiT, an Omni KV transfer manager extracts finished AR blocks, publishes
+them under KV-specific keys, and the diffusion runner injects them as past_key_values before
+denoising. In both cases the bytes still move on OmniConnector (or the configured KV backend);
+only the extraction, keying, and apply steps are KV-specific. Intra-stage decode continues to use
+the stage-local paged KV manager for ordinary attention, including optional prefix reuse of cached
+hidden and multimodal side tensors on a block hit. Diffusion workers can likewise allocate and hold
+paged KV under scheduler-managed block tables for models that need durable attention state on
+the DiT side (for example HunyuanImage3), so diffusion cache ownership is no longer only ad-hoc
+model-local buffers. That destination-side pool is what lets AR→DiT transfer land into reserved
+blocks instead of opaque contiguous dumps; coverage still varies by pipeline.
+Boundary with the Connector. Intermediate-data management answers which tensors an edge
+needs and how producers and consumers agree on readiness. The connector answers where those
+bytes live and how they are copied between processes or hosts. The orchestrator retains admission,
+sticky routing, abort, and completion; it never becomes a bulk tensor bus. Section 2.5 develops the
+transport contract and backend selection that make this split concrete.
+2.5 Connector
+Section 2.4 classifies the intermediate payloads stages exchange. This subsection covers the trans-
+port that moves those payloads once an edge has decided what to send. Hidden states, codec chunks,
+latents, and packed KV blocks can be large enough that shipping them through the orchestrator pro-
+cess would serialize the control loop and inflate host memory traffic. At the same time, the orches-
+trator must retain a precise view of request membership, cancellation, and completion. vLLM-Omni
+resolves this tension with an explicit control/data split. Scheduling signals and lightweight metadata
+remain on the orchestrator path. Heavy payloads move through OmniConnector on the data plane
+shown in the system overview (Section 2.1).
+Transport Contract. OmniConnector exposes a narrow transport interface for put, get, cleanup,
+and health checks. A producer publishes a payload under a key and returns connector metadata small
+enough to travel on the control queue, such as a shared-memory name or a remote transfer handle.
+The consumer uses that metadata to fetch the payload into local buffers. The connector itself is
+semantics-agnostic: it does not interpret whether a blob is a hidden-state chunk, a codec frame, or
+a KV block. Chunk-transfer and KV-transfer layers sit above this interface and own request-level
+lifecycle: when keys are created, retried, prefetched, or retired. The same transport can therefore
+carry stage inputs, async_chunkframes, and KV blobs without proliferating per-artifact networking
+stacks.
+Placement-Aware Backends. Backend selection follows placement. On a single node, shared
+memory is the default path for large tensors because it avoids copies through the orchestrator address
+space while preserving low-latency access between local stage processes. Across nodes, vLLM-
+Omni supports store-oriented and transfer-engine backends, including Mooncake TCP and RDMA
+paths, together with platform-specific transports where required by the accelerator fabric [24]. Edges
+between stages may choose backends independently. A local thinker-to-talker edge can remain on
+shared memory for hidden-state chunks, while a prefill-to-decode or AR-to-remote-DiT edge uses
+a transfer-engine backend for KV blocks. Health and cleanup hooks allow failed transfers to be
+detected without leaving orphaned segments in shared memory or remote stores.
+Composition with Streaming and KV Movement. Connector usage is shared by chunk stream-
+ing and KV transfer, but their control policies differ. Under async_chunk, workers publish chunk
+10
+
+===== PDF PAGE 11 =====
+vLLM-Omni Technical Report
+Lifecycle
+open update / signal close admit / evict
+State continuity
+KV / latents / fences
+Admission
+caps / idle / eviction
+Concurrent I/O
+listen while speak
+Specialize
+Full-duplex World-model Video / OpenPI AR–DiT KV
+Figure 6: Session control: lifecycle steps, three shared concerns, and modality specializations.
+keys as upstream tokens or frames become available, and the orchestrator skips redundant control-
+plane forwards for edges that already receive chunks on the data plane (Section 2.2). Under AR-
+to-DiT or PD KV transfer, the KV path packs blocks and often prefers transfer-engine backends
+for bulk movement, optionally prefetching before the consumer blocks on context injection (Sec-
+tion 2.4). In both settings the invariant is identical. Admission, routing, and completion stay with
+the orchestrator. Payload bytes stay with the connector. That invariant is what keeps multi-stage
+disaggregation practical as pipelines grow beyond a single host.
+2.6 Session-Oriented Control
+Streaming in Section 2.2 describes progress inside one request: chunked inputs, incremental out-
+puts, and inter-stage async_chunkhandoffs share a single request identity until the final-output set
+drains. A growing fraction of omni workloads need something stronger. Full-duplex speech agents
+continue listening while synthesizing responses. World models retain latent state across rollouts.
+Streaming video sessions accept mid-generation edits. Robot policies repeatedly map observations
+to actions under a stable interaction identity. These workloads still execute on the multi-stage run-
+time, but they cannot be described as one-shot generate-and-complete jobs.
+vLLM-Omni therefore treats session-oriented control as an extension of the same orchestrator, not
+as a second runtime (Figure 6). Streaming supplies the I/O hooks; the session layer adds a longer-
+lived identity, retention policy, and capacity admission across turns or forward calls. The concrete
+APIs differ by modality, yet the underlying control requirements recur.
+Session Lifecycle. A session carries an identity that outlives a single generate invocation. It can
+be opened, updated, signaled, and closed. Capacity admission may reject new sessions when a
+deployment profile is saturated, which is essential for realtime speech paths whose per-session GPU
+footprint is large. Idle leases, explicit reset, and eviction reclaim resources when clients disconnect
+or stop producing useful work. Full-duplex control uses open, append, signal, and close operations
+with hard session caps and fencing metadata. World-model state managers create typed sessions
+and reclaim them under LRU policy when capacity is exceeded. Video and robot entrypoints expose
+start, interaction or infer, and stop or reset operations with idle timeouts. Across these surfaces,
+lifecycle policy belongs to the control plane; stage engines remain responsible for compute.
+State Continuity. Sessions exist because some state must persist across turns and forward calls.
+That state may include conversation or stage KV, latent buffers, epoch and turn fences, or engine-
+owned AR–diffusion session KV. Ownership is deliberate. Paged KV used by AR–diffusion runners
+remains inside the engine KV pool, where block allocation and attention kernels already operate.
+Non-KV world-model artifacts such as latent rings are managed by a typed session-state layer that
+accounts for device-resident bytes and supports allocate, commit, view, reset, and evict operations.
+Fencing metadata prevents a delayed update from an older turn from mutating a newer response.
+This split keeps paged KV and application-level session memory composable instead of collapsing
+every persistent tensor into one opaque bag.
+Concurrent Bidirectional I/O. Session workloads commonly accept input while output is still
+in flight. Duplex speech continues to append microphone audio during playback. Streaming video
+can ingest frames or prompt interactions while denoising proceeds. Robot serving repeatedly con-
+sumes observations and emits action chunks under a sticky session identifier. These patterns reuse
+11
+
+===== PDF PAGE 12 =====
+vLLM-Omni Technical Report
+the streaming-update and interaction hooks from Section 2.2, then add session identity, retention,
+and admission on top. Long-lived interaction therefore does not require a second orchestrator; it
+strengthens lifetime and concurrency semantics on the existing control plane.
+Workload Specialization. Full-duplex control and world-model session state are evolving sub-
+systems and should be read as capability layers rather than as universally enabled defaults. AR–
+diffusion session KV is likewise specialized and is best understood together with the engine and
+intermediate-data discussions in Sections 2.3 and 2.4. Streaming video and OpenPI robot loops are
+thinner serving-facing specializations of the same axes. Wire protocols for all of these surfaces are
+specified in Section 4. The architectural claim is correspondingly narrow: vLLM-Omni lifts long-
+lived multimodal interaction into a shared session control model, instead of maintaining a separate
+runtime per interaction style.
+3 Platforms and Ecosystem
+The multi-stage architecture in Section 2 is useful in production only when it travels with the hard-
+ware, efficiency tooling, and surrounding workflows that operators already depend on. This section
+develops three supporting layers: platform plugins for multiple accelerators, an efficiency stack that
+attaches to stages without changing the control plane, and ecosystem hooks for deployment recipes,
+upstream vLLM alignment, and RL training handoff. Quantitative speedups are deferred to Sec-
+tion 5.
+3.1 Hardware Platforms
+Hard-coding a device software stack into the orchestrator couples model support to a single accel-
+erator line. In practice the same Omni or diffusion pipeline must land on Hopper GPUs in one
+region and Ascend NPUs in another, without a second control plane. vLLM-Omni therefore follows
+the platform-plugin discipline of upstream vLLM [17]: exactly one OmniPlatform is resolved at
+process start from builtin detectors and optional out-of-tree entry points. Detection probes the local
+device stack (for example NVML, AMDSMI, torch.npu, or XPU availability) and returns a plat-
+form class path. Out-of-tree plugins can register additional platforms through the Omni entry-point
+group without forking the orchestrator. After resolution, the orchestrator, stage, and connector con-
+tracts remain unchanged. Only worker bindings, attention backends, and device preparation hooks
+swap.
+Platform Contract. An OmniPlatforminherits vLLM’s device platform and adds Omni-specific
+hooks that stages consult at construction time. The required surface is small. Each platform names
+its autoregressive and generation worker classes, and a default root for stage configuration pack-
+ages. Optional hooks cover the places where accelerators diverge most in Omni workloads: dif-
+fusion attention backend selection, fused-MoE runtime preparation, packed-module mappings for
+quantized checkpoints, diffusion worker configuration, and one-shot model patches that cannot live
+in a portable graph. Because these hooks sit behind a single interface, a stage YAML can stay
+device-agnostic while the platform supplies the concrete kernels and runners.
+Specialization Spectrum. Builtin backends differ in how deeply they specialize, not in whether
+they speak a different orchestration language. CUDA is the default path: it reuses the shared GPU
+AR and generation workers and carries the broadest diffusion attention and quantization coverage,
+including compute-capability-aware routing among FlashAttention, cuDNN, and related backends.
+ROCm and MUSA also reuse the shared GPU workers, but inject platform patches and attention
+defaults (for example Triton attention on ROCm, and a vllm-musaplugin dependency for MUSA).
+Ascend NPU and Intel XPU take the opposite end of the spectrum: dedicated AR and generation
+workers, vendor collective backends (hccl, xccl/ccl), and platform-local runtime hooks. NPU
+further illustrates why a plugin boundary matters for Omni. TTS code2wav and tokenizer paths,
+Ascend custom ops, NZ weight formats, fused-MoE forward context, and even NPU-local connector
+variants are applied inside the platform rather than threaded through the orchestrator. XPU follows
+a similar dedicated-worker pattern and is commonly deployed through the documented container
+flow. Per-backend coverage continues to evolve with releases.
+12
+
+===== PDF PAGE 13 =====
+vLLM-Omni Technical Report
+Portability Invariant. Porting a stage therefore reduces to selecting or implementing the platform
+hooks and pointing stage configuration at the resulting workers. Omni and diffusion pipelines do
+not need a second orchestrator per device. Heterogeneous clusters can still place different stages
+on different backends when topology or capacity requires it, because the orchestrator and connector
+already treat placement as a binding problem. The invariant is that control-plane semantics stay
+device-agnostic while device-specific performance work remains inside platform plugins.
+3.2 Efficiency Stack
+Omni pipelines are memory- and latency-sensitive for different reasons than text-only LLM serv-
+ing. Diffusion transformers amplify weight footprint across many denoising steps; multi-stage omni
+models keep several engines resident; and speech paths care about first-packet latency as much as
+steady-state throughput. vLLM-Omni therefore exposes an efficiency stack that attaches to stages
+instead of replacing the runtime. The same entrypoint and orchestrator continue to drive requests.
+Stages opt into quantization, offload, compilation, and cache backends according to model and de-
+vice constraints.
+Quantization. Checkpoint and online quantization are routed through a unified factory that ex-
+tends the vLLM quant registry with Omni-specific configurations. Supported families include FP8
+and INT8 weight-activation schemes, ModelOpt FP8 and NVFP4 checkpoints, GGUF, AutoRound
+and INC style checkpoint quantization, offline SVDQuant-style W4A4 packs for selected diffu-
+sion models, and CUDA-only bitsandbytes weight-only modes. Ascend adds MXFP8, MXFP4,
+and msModelSlim paths for selected diffusion models. Coverage is intentionally scoped. Diffusion
+quantization focuses on the transformer body by default, leaving tokenizers, VAEs, and schedulers
+on the base precision unless a method guide says otherwise. Multi-stage omni and TTS pipelines
+typically quantize the autoregressive thinker or language-model stage when the checkpoint carries
+a supported configuration; non-AR stages remain in higher precision until explicitly validated. Un-
+verified backend and model cells should be treated as experimental rather than universally available.
+Offload and Sleep. Diffusion stages can move inactive modules or layers to CPU to reduce peak
+device memory during long denoise trajectories. Host-weight plans and related layerwise offload
+paths further let large DiT deployments keep inactive weights off device without changing the or-
+chestrator. A separate sleep mode releases resident weights between serving and training phases,
+which is particularly relevant for RL colocation. Level-1 sleep offloads weights to CPU and can
+be woken for subsequent serve intervals. The same sleep/wake surface is available on AR stages
+through AsyncOmni for online serving suspension (Section 2.2). Deeper demapping hooks exist for
+more aggressive memory reclamation, but wake and reload semantics for the deepest level remain
+incomplete; operators should treat them as partial control-plane hooks rather than a finished memory
+manager.
+Compilation and Diffusion Caches. Autoregressive stages inherit cudagraph and compilation
+behavior from upstream vLLM on platforms that support those paths. Codec and vocoder stages
+can also capture model-owned CUDA graphs over bounded shape buckets and fall back to eager
+execution outside them. Examples are the Qwen3-TTS Code2Wav and fused streaming decoders
+and, in opt-in profiles, CosyVoice3 HiFT decoding, the MOSS-TTS-Local codec, and Higgs Audio
+v3 codec shapes. Diffusion stages default to regional torch.compile over hot blocks, which re-
+duces kernel-launch overhead without requiring a single static full graph for every resolution and
+step count. Full-graph compilation remains more brittle and is not the default. For iterative de-
+noisers, TeaCache and Cache-DiT provide first-class step-to-step reuse. Secondary caches such as
+MagCache and model-specific step caches exist in tree, but they are less mature than the primary
+backends. Parallelism knobs for diffusion (sequence parallel, CFG parallel, tensor and pipeline
+parallel, HSDP, expert parallel, and VAE parallel) compose with these caches under documented
+compatibility constraints, again without changing orchestrator control flow.
+Collectively, these mechanisms let a deployment trade memory, latency, and throughput while pre-
+serving one entrypoint and one orchestrator. They are accelerators on top of Section 2, not alternate
+runtimes.
+13
+
+===== PDF PAGE 14 =====
+vLLM-Omni Technical Report
+3.3 Ecosystem and RL
+A serving runtime becomes an ecosystem component only when it is easy to deploy, easy to embed,
+and easy for adjacent systems to control. vLLM-Omni therefore invests in recipes and application
+clients for operators, release alignment with upstream vLLM for maintainability, and an explicit
+training–serving control surface for RL frameworks.
+Recipes and Application Clients. Deployment recipes follow a vendor-organized layout aligned
+with the broader vLLM recipe ecosystem. Each recipe documents a concrete model, a hardware
+sketch, and a serve command so that common Omni, TTS, image, video, world-model, and robot
+setups can be reproduced without reverse-engineering stage YAML from scratch. On the application
+side, a ComfyUI integration provides thin nodes that call OpenAI-compatible image, video, under-
+standing, and TTS endpoints. The integration is intentionally a client of the Omni server rather than
+an in-process fork of the engine, which keeps workflow UI concerns outside the runtime boundary.
+Upstream vLLM Alignment. vLLM-Omni tracks the upstream vLLM major and minor release
+line. Omni model registration plugs into vLLM’s general plugin mechanism, and platform-specific
+dependency sets are selected by target device at build or install time. Version skew between vLLM-
+Omni and vLLM is detected at import time and reported explicitly. This alignment allows Omni to
+reuse AR scheduling, paged KV management, and cudagraph infrastructure instead of maintaining
+a divergent LLM engine. It also constrains Omni feature work to remain composable with upstream
+improvements rather than patching around a frozen fork.
+Training–Serving Handoff. Reinforcement-learning and post-training frameworks such as
+VeRL-Omni [26] drive vLLM-Omni as the rollout and serving backend, as shown in Figure 7. The
+serving side exposes a narrow control surface for that handoff rather than owning the training loop.
+Rollouts go through the asynchronous generate path or the OpenAI-compatible server. Collective
+RPCs reach workers and stages for control operations; worker extensions can inject trainer-specific
+methods without restarting the process. Diffusion LoRA add and remove APIs support adapter-
+weight handoff during training. Sleep and wake free device memory between train and serve phases.
+Custom pipeline re-initialization lets a stage swap into a logprob or other trainer-facing pipeline
+without tearing down the whole engine. Weight synchronization and optimizer state remain out-
+side vLLM-Omni. From the serving perspective, the contract is stable generation plus these control
+hooks.
+14
+
+===== PDF PAGE 15 =====
+vLLM-Omni Technical Report
+Diffusion / Omni RL trainers (VeRL-Omni)
+FlowGRPO
+(On-policy / async)
+Omni-PPO
+(On-policy / async)
+DPO
+(Online / offline)
+Training system (VeRL ×VeRL-Omni)
+Actor engine
+DiffusersFSDP2
+VeOmni / Megatron
+data samples
+TransferQueue
+/ RPC
+update
+weights trajectories
+& feedback
+Rollout engine
+vLLM-Omni (vLLM)
+Multi-modal generation and reward
+generate
+trajectories
+Reward engine
+Visual Audio
+Figure 7: vLLM-Omni as the multi-modal rollout backend in VeRL-Omni.
+4 Supported Models and API Interfaces
+Section 2 fixed the runtime mechanisms. This section maps those mechanisms onto the external
+surfaces that applications actually call, and onto the model families that run as multi-stage pipelines
+in practice. The APIs are intentionally thin adapters over the asynchronous online entrypoint and the
+orchestrator (Section 2.2). They translate wire protocols into request admission, streaming progress,
+and session lifecycle events. The model families are configured multi-stage pipelines over the en-
+gines in Section 2.3. They reuse the same connector, KV, and session machinery rather than forking
+a server per modality. Coverage evolves with releases; the living matrix lives in the project docu-
+mentation. Here we emphasize the stable contracts and representative topologies.
+4.1 API Interfaces
+vLLM-Omni exposes two complementary serving surfaces. OpenAI-compatible HTTP and Web-
+Socket endpoints cover chat, speech, image, video, and realtime duplex traffic for multimodal assis-
+tants and media generation. An OpenPI robot endpoint covers observation-to-action policy serving
+for embodied agents. Both surfaces bind to one Omni process and one loaded multi-stage pipeline.
+They differ in payload shape and session semantics, not in the underlying control plane.
+4.1.1 OpenAI-Compatible APIs
+The OpenAI-compatible server is the default online entrypoint for product integrations. By default,
+a single API server process hosts chat, speech, image, and video handlers alongside a small set of
+realtime WebSocket adapters. For CPU-bound frontends, –api-server-count can start several
+API worker processes, each with its own frontend processor and orchestrator, over one shared set of
+stage engines. This mode currently rejects diffusion stages. Handlers validate protocol fields, con-
+struct Omni requests, and demultiplex orchestrator outputs into OpenAI-shaped responses. Engine
+15
+
+===== PDF PAGE 16 =====
+vLLM-Omni Technical Report
+selection and stage topology remain behind the model registry and deploy configuration. Operators
+therefore serve a Qwen-Omni pipeline, a CosyVoice3 TTS stack, or a Wan video DiT through the
+same binary, with different stage topologies and different active surfaces.
+Modality Surfaces. Chat completions is the primary multimodal chat surface. Clients send
+OpenAI-style messages, optionally with image, audio, or video content parts, and request text and/or
+audio modalities in the response. When audio is not requested, the orchestrator can skip talker and
+waveform stages on Omni pipelines that declare that shortcut. Streaming uses Server-Sent Events
+(SSE), including incremental text and base64 audio deltas for omni models. The same chat surface
+can also drive selected diffusion image workloads through message content plus generation knobs
+in request extensions, which keeps simple T2I clients on a familiar path.
+Speech synthesis follows the OpenAI speech contract, with optional batch and voice-management
+helpers. Responses may be full audio bytes, chunked raw audio, or speech SSE events. A streaming
+speech WebSocket accepts incremental text and flushes synthesis on an explicit end-of-input event,
+matching the streaming-input progress model in Section 2.2. A separate audio-generate surface
+targets non-TTS diffusion audio generators such as Stable Audio, which share the speech product
+category but not the TTS stage topology.
+Image generation and editing use the standard OpenAI image contracts. These surfaces typically
+return base64 payloads or a file download body rather than token SSE. Video serving offers both
+asynchronous jobs with status and content polling, and a synchronous path that returns raw video
+bytes. Async jobs fit long DiT trajectories; the sync path fits short clips and tighter client loops.
+Selected world-model and policy checkpoints also accept action-oriented fields on the video surface
+when the loaded pipeline exposes that mode.
+Realtime Sessions. Longer interactive loops move to WebSockets. A video-chat adapter streams
+camera frames and optional audio into an omni chat session, then returns text or audio deltas under
+the same request identity. A realtime video adapter drives generated-video sessions through start,
+interaction, and stop events, which bind to the session layer in Section 2.6. An OpenAI-style realtime
+event stream covers speech agents; duplex mode routes the same traffic onto full-duplex session
+control instead of a one-shot completion API. Across these sockets, the wire format changes; the
+orchestrator’s notions of streaming updates, midway interaction, and session fencing stay the same.
+Table 1 summarizes how the main surfaces map onto transports and typical stage topologies. The
+table is a capability sketch rather than an endpoint catalog; concrete paths live in the serving docu-
+mentation.
+Table 1: OpenAI-compatible and robot serving surfaces in vLLM-Omni. Stage topologies are rep-
+resentative; deploy overlays may add or skip stages.
+Surface Transport Typical stages Streaming
+Chat HTTP/SSE thinker→talker→code2wav text/audio
+Speech TTS HTTP/SSE/WS talker→code2wav chunked audio
+Images HTTP DiT or AR→DiT full payload
+Videos HTTP job/sync video DiT / flow poll or bytes
+Video realtime WebSocket omni AR or DiT session frame/chunk
+Duplex WebSocket llm→tts→code2wav bidirectional
+OpenPI robot WS msgpack policy DiT / AR–DiT obs→actions
+4.1.2 Robot Serving
+Robot policy serving does not fit cleanly into chat completions. Policies consume structured obser-
+vations and emit action tensors on a tight control loop. vLLM-Omni therefore exposes a dedicated
+OpenPI-compatible WebSocket adapter. The transport is msgpack rather than JSON. After connect,
+the server advertises a policy configuration (action horizon, action keys, image resolution, and re-
+lated metadata). Each inference message carries a robot observation; the server returns actions. The
+first call in a session may reset policy state, and an explicit reset clears continuity between episodes.
+Idle sockets time out to bound leaked sessions.
+16
+
+===== PDF PAGE 17 =====
+vLLM-Omni Technical Report
+AR Omni
+TTS / Speech
+T/A/I/V thinker talker wav
+→text / audio
+Text talker codec Audio
+low TTFP via async_chunk
+Diffusion I/V
+T/I DiT steps I/V
+optional AR→DiT front-end
+World Models
+obs DiT session next V
+VLA / Robot
+I/T/obs policy Actions
+Full-Duplex
+live A omni/TTS Audio
+feedback rollouts
+OpenPI obs→act loop
+listen while speak
+Figure 8: Six workload families as multi-stage patterns on one runtime.
+This path is enabled only when the loaded model advertises a policy-server configuration. Under
+the hood, observations enter a diffusion or AR–diffusion stage as structured extras, not as chat
+messages. Session continuity, when required, uses the same session-oriented controls as world-
+model rollouts (Section 2.6), rather than inventing a second robot runtime. Product clients that
+already speak OpenPI can therefore target Omni without rewriting the observation–action loop into
+prompts.
+4.2 Supported Model Families
+We group supported models by serving topology rather than by marketing category. Families dif-
+fer in which engines they instantiate and how stages are wired. They share one orchestrator, one
+connector fabric, and one session abstraction. Hybrid AR-plus-DiT pipelines appear inside the fam-
+ilies that need them; they are not treated as a separate top-level category. Near-identical checkpoint
+variants that share one architecture are collapsed into a single row. Per-backend coverage lives in
+the project documentation and evolves with releases. The subsections below expand the architecture
+hooks each family stresses. Figure 8 summarizes what each family does and the stage pattern it
+typically exercises. Table 2 then lists supported models one row each, with family, default stage
+topology, input/output modalities, and primary serving surface.
+Table 2: Supported models in vLLM-Omni. Each row is one model line. Citations point to the
+original paper, arXiv preprint, or vendor technical report when available. Stages are default de-
+ploy topologies; overlays may add, fuse, or skip stages. Modalities: T = text, A = audio, I = image,
+V = video, Act = action/observation.
+Model Family Stages Input Output Surface
+Qwen3-Omni [5] AR Omni thinker→talker→code2wav T/A/I/V T/A Chat / realtime
+Qwen2.5-Omni [4] AR Omni thinker→talker→code2wav T/A/I/V T/A Chat
+MiniCPM-o 4.5 [27] AR Omni llm→tts→code2wav T/A/I/V T/A Chat / duplex
+PersonaPlex [28] Duplex Moshi-style S2S + session A (+T) A Duplex
+Nemotron VoiceChat [29] Duplex native S2S + session A (+T) A Duplex
+Ming-flash-omni 2.0 [30] AR Omni thinker→tts / thinker→DiT T/A/I T/A/I Chat / image
+MiMo-Audio [31] AR Omni fused thinker–
+T/A T/A Chat
+talker→code2wav
+Covo-Audio-Chat [32] AR Omni omni audio chat stages T/A T/A Chat
+Dynin-Omni [33] AR Omni token2{text,image,audio} T/A/I T/A/I Chat
+Step-Audio2 AR Omni thinker→token2wav T/A T/A Chat
+Qwen3-TTS [34] TTS talker→code2wav, or fused
+T (+ref A) A Speech
+talker
+CosyVoice3 [9] TTS talker→code2wav (flow) T (+ref A) A Speech
+Fish Speech S2 Pro [35] TTS slow AR→DAC codec T (+ref A) A Speech
+Voxtral TTS [36] TTS audio gen.→tokenizer T A Speech
+Higgs-Audio v2 [37] TTS talker→code2wav T (+ref A) A Speech
+Higgs-Audio v3 [37] TTS talker→code2wav T (+ref A) A Speech
+IndexTTS-2 [38] TTS talker→S2Mel T (+ref A) A Speech
+Continued on next page
+17
+
+===== PDF PAGE 18 =====
+vLLM-Omni Technical Report
+Model Family Stages Input Output Surface
+IndexTTS-2.5 [38] TTS talker→S2Mel T (+ref A) A Speech
+MOSS-TTS / TTSD [39] TTS talker→codec T (+ref A) A Speech
+MOSS-TTS-Realtime [39] TTS talker→codec T (+ref A) A Speech
+MOSS-TTS-Local [39] TTS talker→codec T (+ref A) A Speech
+MOSS-TTS-Nano [39] TTS compact TTS stages T A Speech
+MOSS-VoiceGenerator [39] TTS talker→codec T A Speech
+GLM-TTS [40] TTS talker→vocoder T (+ref A) A Speech
+Ming-omni-tts [6] TTS LLM→audio-VAE T (+ref A) A Speech
+Audex TTS thinker→code2wav T A Speech
+dots.tts TTS single AR talker T A Speech
+Gepard-1.0 TTS single AR codec TTS T (+ref A) A Speech
+Audio8 TTS TTS slow AR→codec T A Speech
+OmniVoice [41] TTS single DiT TTS T (+ref A) A Speech
+VoxCPM2 [42] TTS latent generator T (+ref A) A Speech
+Stable-Audio-Open [43] Audio single DiT audio T A Audio gen.
+MiniMax-Music3 Audio talker→decoder T A Audio gen.
+MOSS-SoundEffect [39] Audio talker→codec T A Audio gen.
+Qwen-Image [10] Image single DiT T I Image
+Qwen-Image-Edit [10] Image single DiT (edit) T/I I Image edit
+Qwen-Image-Layered [10] Image single DiT T/I I Image
+FLUX.1-dev / schnell [12] Image single DiT T I Image
+FLUX.1-Kontext [12] Image single DiT (edit) T/I I Image edit
+FLUX.2-dev [12] Image single DiT T I Image
+FLUX.2-klein [12] Image single DiT T I Image
+Z-Image-Turbo [44] Image single DiT T I Image
+SDXL [45] Image single DiT T I Image
+SD3.5 [46] Image single DiT T I Image
+LongCat-Image [47] Image single DiT T I Image
+LongCat-Image-Edit [47] Image single DiT (edit) T/I I Image edit
+Ovis-Image [48] Image single DiT T I Image
+ERNIE-Image [49] Image single DiT T I Image
+OmniGen2 [50] Image single DiT T/I I Image
+HiDream-I1 [51] Image single DiT T I Image
+Krea 2 [52] Image single DiT T I Image
+Boogu-Image [53] Image single DiT T/I I Image
+NextStep-1.1 [54] Image single DiT T I Image
+GLM-Image [55] Image AR→DiT T I Image
+HunyuanImage-3.0 [56] Image AR→DiT / DiT-only T I Image
+BAGEL [57] Image thinker→DiT / DiT-only T/I T/I Image / chat
+MammothModa2 [58] Image AR→DiT T/I T/I Image / chat
+SenseNova-U1 [59] Image DiT-only T/I I Image
+Wan2.1/2.2-T2V [11] Video single DiT T V Video
+Wan2.2-I2V [11] Video single DiT T/I V Video
+Wan2.2-S2V [11] Video single DiT T/A V Video
+Wan2.1/2.2-VACE [11] Video single DiT T/I/V V Video
+LTX-2 / LTX-2.3 / LTX-
+Video one-stage DiT T/I V Video
+2.5 [60]
+LTX-2 distilled [60] Video two-stage DiT T/I V Video
+SANA-Video [61] Video single DiT (T2V/I2V) T/I V Video
+HunyuanVideo-1.5 [62] Video single DiT (T2V/I2V) T/I V Video
+Helios [63] Video DiT / pyramid T/I V Video
+LingBot-Video [64] Video dense / MoE DiT T V Video
+MiniMax H3 [65] Video joint DiT (T2VA/Ref2VA) T/I/V/A V/A Video
+MAGI-2 Video single DiT (T2VA/I2VA) T/I V/A Video
+LongCat-Video-Avatar-1.5 Video single DiT (AT2V/AI2V) T/A/I V Video
+Lance [66] Video DiT video T/I V Video
+Cosmos3-Nano/Super [13] World DiT omni (+A/Act) T/I/V/Act I/V/A/Act Video / OpenPI
+DreamZero-DROID [67] World AR–DiT + session I/Act V/Act Video / OpenPI
+LingBot-World 2.0 World single DiT session T/I V Video realtime
+SANA-WM World single DiT (I2V + camera) T/I/Act V Video
+GR00T N1.7 [15] VLA policy DiT I/T/Act Act OpenPI
+π0 [68] VLA policy DiT I/T/Act Act OpenPI
+InternVLA-A1 [69] VLA VLA pipeline I/T/Act Act Offline / OpenPI
+4.2.1 Autoregressive Omni
+Autoregressive omni models are the canonical multi-stage AR pipeline, typified by Qwen2.5/3-
+Omni (thinker→talker→code2wav) and MiniCPM-o (llm→tts→code2wav) [4, 5]. The thinker (or
+LLM) stage performs multimodal understanding and text generation; the talker emits speech codecs;
+and code2wav reconstructs waveforms. Ming-flash-omni and related lines add modality branches
+such as thinker→DiT for image generation [6, 30]. Other omni stacks in tree fuse thinker and
+18
+
+===== PDF PAGE 19 =====
+vLLM-Omni Technical Report
+talker, or insert ASR front-ends, but they still fit the same multi-stage pattern. Beyond those default
+topologies, production Omni serving leans on three architecture hooks already defined in Section 2.
+Omni speech paths enable async_chunkon talker-to-code2wav and similar edges so waveform de-
+coding overlaps codec prediction (Section 2.2). In the conventional batch handoff, the waveform
+stage would wait until the talker finished an entire utterance, which serializes codec prediction and
+vocoding and inflates time-to-first-packet (TTFP). Under async_chunk, the orchestrator pre-warms
+the downstream stage, workers publish codec chunks on the connector as soon as they are produced,
+and stage-specific chunk processors assemble those chunks into runnable decoder inputs. The or-
+chestrator then suppresses the redundant control-plane forward that the batch path would otherwise
+issue for the same edge. Thinker and talker decoding continue while early waveform packets already
+leave toward the client. Deploy overlays choose which edges stream and which remain full-payload,
+so text-only or non-speech branches need not pay the chunk protocol cost.
+The same loaded Omni graph often serves mixed traffic: some requests want spoken replies, others
+want text understanding only. When the client requests text-only modalities, the orchestrator skips
+talker and code2wav stages if the pipeline declares that shortcut. Skipped stages do not consume
+scheduling slots or connector bandwidth, even though their weights may remain resident for con-
+current speech requests. This selectivity is expressed as orchestrator progress rules rather than as
+a second model server, which keeps chat completions and omni speech on one process while still
+avoiding unnecessary speech compute.
+Thinker, talker, and waveform stages have mismatched memory and latency profiles. Multimodal
+thinkers are weight-heavy and benefit from large-batch AR scheduling; vocoders are often lighter in
+batch dimension but sensitive to placement relative to the audio path. vLLM-Omni therefore allows
+these stages to sit on different devices or hosts, with independent replica pools and load-balancing
+policies (Section 2.3). Sticky routing pins a chunked request to the same downstream replica so that
+async_chunk state remains coherent across packets. Operators can scale understanding capacity
+without over-provisioning vocoders, which is difficult when the entire Omni stack is fused into
+one monolithic process. Qwen3-Omni also exposes a turn-based /v1/realtime path that attaches
+continuous input to a live request identity, without resume, playback acknowledgement, or overlap
+handling. That path is a realtime chat API, not a full-duplex session.
+4.2.2 Speech Models
+Text-to-speech (TTS) and broader speech-generation models drop the full omni understanding stack
+and keep a talker or codec predictor plus a vocoder or flow-matching decoder, as in Qwen3-TTS
+and CosyVoice3 [9]. Other lines include Fish-Speech-style AR-plus-codec stacks, Voxtral-style
+generation pipelines, and single-stage diffusion TTS. For this family, TTFP and stable streaming
+under interactive input dominate the systems agenda more than peak tokens-per-second on a thinker.
+Deploy defaults for CosyVoice3 and Qwen3-TTS turn on async_chunk so codec frames enter the
+vocoder while the AR talker is still decoding. That overlap is the same inter-stage mechanism used
+by Omni speech, but TTS deployments lean on it even more aggressively because there is no heavy
+thinker stage to hide behind. On the wire, chunked PCM, speech SSE events, and the incremental-
+text speech WebSocket all demultiplex through the orchestrator’s streaming output path rather than
+through a TTS-specific runtime. The result is that online speech serving reuses Omni’s control and
+data planes end to end: stage advancement, connector chunk publish/subscribe, and client delivery
+share one request identity. Operators who need coarser handoffs can disable async chunking per
+deploy overlay without changing the API surface. On Qwen3-TTS, an adaptive chunk ramp can
+widen or shrink chunk watermarks from vocoder buffer feedback so TTFP and underrun risk are
+not locked to a single static size. Qwen3-TTS also offers an opt-in fused single-stage pipeline for
+one GPU, where the talker owns a stateful streaming codec decoder and returns PCM directly. This
+removes the code2wav stage and its connector hop. Section 5.3 compares it with the two-stage
+default.
+The AR talker is where continuous batching, compilation, and prefix reuse of prompt or refer-
+ence embeddings pay off first. Vocoders and flow-matching decoders are often memory-heavy,
+less amenable to large-batch AR tricks, and sometimes prefer different quantization or compile set-
+tings. Disaggregating talker and vocoder therefore lets each stage take a different efficiency profile
+from Section 3.2: quantize and graph-capture the talker early, keep the vocoder at higher precision
+until validated, and size replica counts independently. When the codec decoder is light enough to
+19
+
+===== PDF PAGE 20 =====
+vLLM-Omni Technical Report
+share a GPU with the talker, fusing the two removes the inter-stage hop, and the fused Qwen3-TTS
+pipeline on one GPU delivers 1.2–2.2×the audio throughput of the two-stage default on two GPUs
+(Table 8). When both stages remain co-located, the same pipeline still runs; only the binding of
+workers to devices changes. This separation is what makes TTS look like a narrow Omni pipeline
+rather than a one-off speech binary.
+Production TTS rarely synthesizes from bare text alone. Reference audio, language tags, speaker
+or task-type fields, and voice-design knobs must reach the talker stage without inventing a second
+control channel. vLLM-Omni folds those fields into the speech request and stage configuration so
+that voice cloning and multi-speaker serving stay inside the Omni engine. Interactive clients further
+need streaming input: text arrives in segments, synthesis should begin early, and an explicit end-
+of-input event should flush the remaining audio. The entrypoint models that pattern as resumable
+stage 0 updates plus a final flush, which matches speech WebSocket UIs and avoids the latency of
+waiting for a complete HTTP body before any codec token is produced.
+4.2.3 Diffusion Models
+Diffusion image and video models occupy DiT and flow-matching engines, from single-stage Qwen-
+Image, FLUX, and Wan pipelines to hybrid AR→DiT systems such as GLM-Image, HunyuanIm-
+age, and BAGEL [10, 12, 11, 55–57, 16]. MiniMax H3 is a joint video–audio DiT on the same
+surface: one stage serves T2VA and reference-conditioned Ref2VA without a second orchestra-
+tor [65]. Some large video pipelines further disaggregate a text-encoder stage from the DiT body
+when conditioning is heavy enough to warrant its own placement. Video trajectories amplify both
+step count and sequence length, so specialization concentrates on step reuse, parallel execution, and
+memory movement inside the diffusion stage (Section 3.2). The orchestrator still sees an ordinary
+stage; the optimizations attach as engine-local options rather than as alternate runtimes.
+Iterative denoisers repeatedly evaluate similar transformer blocks across timesteps. TeaCache esti-
+mates when consecutive steps are similar enough to reuse modulated activations; Cache-DiT pro-
+vides a complementary backend for step-to-step reuse on supported models. Either backend reduces
+denoise FLOPs on image and long video jobs without changing stage topology, connector edges,
+or API handlers. They are alternatives rather than a stack: enabling both is unsupported, and step-
+execution debugging modes disable caches so that numerical comparisons stay meaningful. Sec-
+ondary caches exist in tree for selected models, but TeaCache and Cache-DiT are the first-class
+paths operators should prefer. Because caching is stage-local, a hybrid AR→DiT pipeline can cache
+the DiT stage while the AR front-end continues to use ordinary AR scheduling.
+High-resolution images and long videos exceed single-GPU activation memory even when weights
+fit. Ulysses and Ring sequence parallelism shard the sequence dimension across devices with dif-
+ferent communication patterns; CFG parallelism evaluates conditional and unconditional branches
+concurrently; tensor, pipeline, and HSDP shard or replicate weights; expert parallel targets MoE
+DiTs; and VAE patch parallel reduces peak memory during decode. These strategies are selected
+per diffusion stage and compose with TeaCache or Cache-DiT only under documented compatibil-
+ity constraints. Importantly, parallelism does not require a second orchestrator: replica and device
+meshes remain bindings on the same stage node that chat or TTS stages use for AR workers. Oper-
+ators therefore scale a Wan or HunyuanVideo stage the same way they scale any other Omni stage,
+while choosing diffusion-specific parallel knobs inside that stage’s engine config.
+When parallelism alone is insufficient, module-wise or layerwise CPU offload moves inactive DiT
+blocks or encoders off device between uses, which is especially useful for large video models and for
+train–serve colocation. Regional compilation lowers kernel-launch overhead on hot denoise blocks
+without demanding a single static full graph for every resolution and step count. Hybrid image
+systems add a further cross-stage concern: an AR or multimodal thinker must condition the DiT.
+Stage-level KV transfer carries packed cache state along the AR→DiT edge so that the diffusion
+stage need not rebuild conditioning from a textual detour alone, and diffusion-side paged KV can
+receive those blocks under scheduler ownership when the pipeline enables it (Section 2.4). Taken
+together, caches, parallelism, offload, compile, and KV handoff are how diffusion families specialize
+inside the shared runtime.
+20
+
+===== PDF PAGE 21 =====
+vLLM-Omni Technical Report
+4.2.4 World Models
+World foundation models such as Cosmos3 and DreamZero predict future visual states under text,
+past observations, and sometimes actions [13]. Unlike one-shot image generation, a rollout is a
+sequence of interactions in which yesterday’s prediction becomes today’s conditioning. The pipeline
+may still be a single diffusion or AR–diffusion stage; what changes is that the control plane must
+keep session-scoped state alive across those interactions (Section 2.6).
+Attention KV is not a sufficient carrier for world-model continuity. Latents, feature buffers, and
+other non-KV tensors must survive from one forward to the next under an explicit session identity.
+vLLM-Omni retains that state in the session state manager, with byte accounting and host offload
+when device memory is tight, so long rollouts do not silently accumulate unbounded GPU residency.
+Previously generated frames can be fed back as observations without rebuilding the entire engine
+request from scratch. Eviction and stop events reclaim state when a session ends, which keeps
+world-model serving from leaking memory across clients. This is the main reason world-model
+serving differs from Wan-style one-shot video even when both use a DiT engine.
+Cosmos3 consolidates text-to-image, text-to-video, image-to-video, video-to-video, optional sound,
+and action-oriented modes behind one pipeline configuration. Mode selection is expressed as request
+modalities and generation arguments on a shared engine, not as a process-per-mode deployment.
+That design matters operationally: the same weights, connector settings, and efficiency knobs serve
+several product surfaces, while the session layer decides whether a call is a cold generation or a
+continuation. DreamZero-style AR–diffusion engines similarly keep a single stage warm and vary
+the interaction payload across steps. Realtime world-model serving can further use tick-style AR–
+diffusion sessions that advance the warm stage on a fixed interaction cadence without rebuilding the
+pipeline between frames.
+Some world-model checkpoints are also policy-capable. When a Cosmos or DreamZero deploy
+advertises policy-server metadata, the same session-backed engine can speak OpenPI for action
+chunks while still serving video rollouts on the generative APIs. The optimization is boundary reuse:
+observation streams, session reset, and latent continuity do not need a parallel robot stack beside the
+world-model server. Deployments that only need generative video simply leave the policy surface
+disabled.
+4.2.5 VLA and Robot Policy
+Vision–language–action models map perception and language to robot actions [14, 15]. GR00T
+N1.7, π0, InternVLA-A1, and policy variants of DreamZero or Cosmos run as diffusion or AR–
+diffusion stages. Their serving contract is an observation-to-action loop, so the important special-
+izations are protocol boundary, concurrency policy, and episode lifecycle rather than speech-style
+TTFP.
+Chat completions are a poor fit for closed-loop control: packing camera tensors into multimodal chat
+messages adds framing overhead and invites prompt-shaped APIs where a policy server is expected.
+The OpenPI adapter instead exchanges msgpack observations and action tensors over a dedicated
+WebSocket, and the diffusion policy stage consumes structured robot observations as engine ex-
+tras. Policy configuration (action horizon, action keys, image resolution, and related metadata) is
+advertised at connect time so that clients can validate embodiment assumptions before the first infer
+call. This keeps actuation on a stable binary contract while still running inside the Omni multi-stage
+runtime.
+Robot policies often require deterministic per-client state across an action horizon and are rarely
+throughput-bound in the LLM sense. Deployments therefore commonly admit one sequence at a
+time and rely on sticky session affinity so that successive observations land on the same worker that
+holds the warm policy state. Continuous batching across many unrelated robots is less valuable than
+avoiding cross-talk between episodes and keeping inference latency predictable for the control loop.
+In that regime, stage replicas still help with multi-robot fan-out, but load balancing prefers affinity
+over least-queue aggression.
+Explicit reset clears continuity between episodes without tearing down device contexts or reloading
+weights. That call is the robot analogue of ending a world-model session: latent or policy state
+from the previous episode must not leak into the next. Idle timeouts close abandoned sockets so
+that leaked robot clients cannot pin GPU memory indefinitely. Together, reset and timeout give
+21
+
+===== PDF PAGE 22 =====
+vLLM-Omni Technical Report
+operators a small control surface for long-lived physical interaction while sharing the same engine
+process used for offline VLA evaluation.
+4.2.6 Full-Duplex
+Full-duplex agents keep listening while speaking. MiniCPM-o duplex configurations, PersonaPlex,
+Nemotron VoiceChat, and related realtime paths reuse omni or TTS pipelines under session mode;
+they do not introduce a separate duplex engine family [28, 29]. The specializations are therefore
+session-level rather than model-architectural.
+A duplex turn is not a strict request/response pair. Microphone audio or text may arrive while
+waveform stages are still emitting chunks for the previous partial reply. vLLM-Omni keeps both
+directions under one session identity so that streaming updates and streaming outputs do not fork
+into disconnected control planes (Section 2.6). Speech edges continue to use async_chunk where
+configured, which means duplex inherits Omni’s low-TTFP path instead of inventing a second chunk
+protocol. Video-chat style inputs extend the same idea to visual frames that condition an ongoing
+omni request.
+Turn taking creates correctness hazards that one-shot chat never sees: stale audio from a previous
+turn must not be treated as context for the next, and too many concurrent duplex sessions can exhaust
+GPU memory. Turn and epoch fences drop or isolate stale segments at session boundaries, and ad-
+mission control rejects new sessions once a deploy-configurable concurrent-session cap is reached.
+Native barge-in of an in-flight reply is model-specific: MiniCPM-o 4.5 advertises it, while Person-
+aPlex and Nemotron VoiceChat do not. These controls sit beside the ordinary Omni multi-stage
+pipeline rather than inside each model implementation, so several duplex-capable checkpoints can
+share one control plane. Only the native /v1/duplexprotocol is still documented as experimental.
+The API therefore presents a realtime socket, while the runtime remains the AR omni pipeline held
+open for the lifetime of a conversation.
+5 Evaluation
+We evaluate vLLM-Omni as a serving system on NVIDIA H100 and H200 GPUs. The speech tables
+(Qwen3-Omni Fixed-Len, Random-MM, and text-only; the TTS portfolio; MiniCPM-o) are mea-
+sured on H200, comparing each model’s default deployment with its opt-in optimized profile. The
+image, video, and world-model tables come from the public H100 multimodal nightly CI at freeze
+day 2026-09-14, or the H100 recipe baseline that feeds that night when a history row is missing. The
+Qwen3-Omni async-chunk and replica tables use H100 recipe baselines averaged over the nightlies
+of 2026-07-05 to 2026-07-11, because those sweeps no longer run every night. The campaign cov-
+ers Qwen3-Omni speech serving with async-chunk and replica sweeps, a TTS portfolio, diffusion
+image and video recipes, Cosmos3/MiniMax video cells, and MiniCPM-o duplex health metrics.
+Cross-framework overlays and engineering-health aggregates are left out of this revision.
+5.1 Experimental Setup
+Hardware and software. Cells run on NVIDIA H100 GPUs in the nightly multimodal pool, except
+the TTS and MiniCPM-o tables, which run on H200 GPUs. GPU counts follow each recipe (Omni
+2–3, TTS/Voxtral 2 by default and 1 for the fused Qwen3-TTS profile, Qwen-Image 1 or 4, Wan 1,
+Cosmos3 demo 2, MiniMax-H3 4). Software SHAs are those recorded by the nightly job of each
+table’s night.
+Recipes and load model. Tables cite recipes under tests/dfx/perf/tests/*.json. Closed-
+loop concurrency C keeps up to C requests in flight; open-loop Random-MM uses an offered
+request_rate. Omni Fixed-Len and TTS use C ∈{1,4,8,16,32}(TTS also C=64); diffusion is
+C=1 except the Qwen-Image step-execution sweep (C ∈{1,2,4,8}).
+Workloads. Fixed-Len-2500/900 stresses 2,500/900 text tokens with text+audio outputs
+(async-chunk vs. no-async-chunk). Random-MM injects synthetic audio or image+video at
+request_rate ∈ {0.1,0.5,1.0}. A text-only Omni arm is compared to thinker-only vLLM; a
+3-GPU cell doubles talker/code2wav replicas. TTS uses Seed-TTS English texts. Image covers
+5122/20-step and 15362/35-step stills plus Cache-DiT under Ulysses2+CFG2. Wan2.2-I2V-A14B
+22
+
+===== PDF PAGE 23 =====
+vLLM-Omni Technical Report
+TTFT (ms)
+async-chunk no async-chunk
+E2EL (s)
+Audio RTF
+3000
+2000
+1000
+140
+120
+100
+80
+60
+40
+20
+1.0
+0.8
+0.6
+0.4
+0.2
+0
+1 4 8 16 32
+Concurrency C
+1 4 8 16 32
+Concurrency C
+1 4 8 16 32
+Concurrency C
+Figure 9: Qwen3-Omni Fixed-Len-2500/900 on 2×H100: async-chunk versus no-async-chunk for
+mean TTFT, E2EL, and audio RTF.
+uses 832×480, 81 frames, 4 steps (plus USP2 and 1280×720/121 frames); Cosmos3-Nano follows
+the official demo; MiniMax-H3 uses 1344×768, 209 frames, 8 steps. MiniCPM-o 4.5 reports chal-
+lenge rows at C ∈{1,4,8}and one duplex Seed-TTS row at C=1.
+Metrics. TTFT is the delay until the first text token leaves the thinker. TTFP is the delay until the
+first audio packet; it is what a listener experiences as time-to-first-sound on speech outputs. TPOT is
+the mean interval between subsequent text tokens (where the recipe exports it). E2EL is wall-clock
+time from client submission until the response completes. RTF is the ratio of audio synthesis time
+to produced audio duration; RTF <1 means generation finishes faster than real-time playback. TTS
+tables report median audio TTFP, median RTF, and audio-seconds per second because the endpoint
+streams audio chunks rather than a text-token timeline. Diffusion tables add mean latency, req/s, and
+peak GPU memory when the CI export includes them. All reported cells complete successfully.
+5.2 Qwen3-Omni Serving
+Concurrency scaling. Qwen3-Omni is a three-stage thinker→talker→code2wav pipeline. Under
+the default async-chunk route, downstream stages can start consuming partial talker output instead
+of waiting for the full codec sequence, which keeps the audio path overlapped with ongoing thinker
+decoding. Table 3 sweeps Fixed-Len-2500/900 on two H200 GPUs under the default V1 deployment
+and the opt-in MRv2 profile. Mean TTFT and E2EL grow with concurrency because more in-flight
+requests queue on the shared thinker and audio stages, yet mean RTF stays below one through C=32
+in both deployments. MRv2 roughly halves mean E2EL and RTF at C≥16 (75.1 to 39.5 s and 0.42
+to 0.21 at C=32) and cuts mean audio TTFP from 1065 to 500 ms at C=32, while thinker TTFT
+is slightly higher (336 vs. 322 ms at C=32). On the measured commit, the MRv2 profile fails at
+startup because shared MRv2 model-state code reads a streaming-decoder attribute that only the
+fused Qwen3-TTS talker defines. All MRv2 Qwen3-Omni numbers use a one-line guard for that
+attribute and are otherwise unmodified.
+Random-MM modality arms. Random-MM holds the offered request_ratefixed while varying
+input modality and whether the client requests text+audio or text-only output (Table 4). Text+audio
+rows pay the full talker and code2wav path, so E2EL reflects both language decoding and stream-
+ing synthesis. On those rows MRv2 lowers mean E2EL by 15–33% (5.28 to 3.53 s on the au-
+dio+image+video arm) and mean RTF from 0.10–0.15 to 0.09–0.11, with thinker TTFT within 3%
+of the default. Text-only arms skip downstream speech stages and finish in under one second of
+E2EL under both deployments. Rows are not directly comparable as a quality ranking: input token
+load and decoding work differ across modality arms.
+Text-only route. Table 5 compares the Omni text-only route with a thinker-only vLLM endpoint
+on the same Fixed-Len lengths, with both running the thinker on a single H200. At C=1, the two
+are within 6% on TTFT and E2EL. At C=32, mean E2EL is identical at 13.7 s, but Omni TTFT is
+860 ms versus 562 ms; we have not isolated how much of that gap comes from the stage graph and
+23
+
+===== PDF PAGE 24 =====
+vLLM-Omni Technical Report
+Table 3: Qwen3-Omni Fixed-Len-2500/900 concurrency sweep (async-chunk, two NVIDIA H200,
+commit ee8fdab1d). “Default” is the nightly V1 recipe; “MRv2” is the H200 MRv2 profile from
+PR #8223 with devices mapped to the same two GPUs, run with a one-line startup fix described in
+the text. Same warm protocol as Table 8; medians over three repetitions.
+TTFT mean (ms) TTFP mean (ms) E2EL mean (s) RTF mean
+C default MRv2 default MRv2 default MRv2 default MRv2
+1 96.0 110.7 241.6 212.1 15.04 12.34 0.109 0.083
+4 118.0 140.3 319.9 256.2 27.24 19.61 0.132 0.090
+8 156.4 206.9 439.5 355.8 32.89 19.20 0.178 0.111
+16 212.2 242.1 687.4 379.6 48.02 26.91 0.261 0.147
+32 322.2 336.3 1064.6 500.4 75.06 39.53 0.423 0.212
+Table 4: Qwen3-Omni Random-MM under open-loop request rates (async-chunk, two NVIDIA
+H200, commit ee8fdab1d). “Default” is the nightly V1 recipe; “MRv2” is the PR #8223 profile as
+in Table 3. Medians over three repetitions.
+TTFT mean (ms) E2EL mean (s) RTF mean
+Input MM Out Rate default MRv2 default MRv2 default MRv2
+audio text+audio 0.1 271.8 278.0 3.11 2.64 0.101 0.085
+image+video text+audio 0.5 198.5 201.9 3.83 2.83 0.117 0.089
+audio+image+video text+audio 1.0 396.9 403.8 5.28 3.53 0.154 0.107
+audio text 0.1 318.4 262.1 0.72 0.66 — —
+image+video text 0.5 195.9 199.4 0.63 0.63 — —
+audio+image+video text 1.0 372.4 388.8 0.89 0.92 — —
+orchestrator in front of the thinker. The MRv2 profile is slower on this route, averaging about 1.0 s
+TTFT and 16.5 s E2EL at C=32. During two separate runs, its thinker exited in the third C=32
+repetition and failed 32 of 128 requests, so the table reports the default deployment.
+Table 5: Fixed-Len-2500/900 text-only on H200 (commit ee8fdab1d): Omni async-chunk route
+(default V1 deployment) versus thinker-only vLLM on one GPU. Medians over three repetitions.
+System C TTFT mean (ms) E2EL mean (s)
+Omni text-only 1 75.0 3.79
+Thinker vLLM 1 70.9 3.66
+Omni text-only 32 860.1 13.73
+Thinker vLLM 32 562.4 13.67
+Streaming chunking. Table 6 and the dashed curves in Figure 9 toggle –async-chunkon Fixed-
+Len. With chunking disabled, code2wav cannot start until the talker has finished its codec sequence
+for a chunk boundary, which removes pipeline overlap between thinker/talker production and audio
+egress. The effect is modest at C=1 but grows with load: at C=32 the no-async cell shows multi-
+second TTFT and mean E2EL well above the async recipe, and mean RTF approaches one because
+the audio path spends more time waiting behind upstream work rather than streaming incrementally.
+Table 6: Async-chunk on versus off on Fixed-Len-2500/900 (2×H100).
+Mode C TTFT mean (ms) E2EL mean (s) RTF mean
+async-chunk 1 96.4 18.51 0.117
+no async-chunk 1 115.8 25.07 0.169
+async-chunk 8 271.9 31.91 0.236
+no async-chunk 8 446.7 37.62 0.247
+async-chunk 32 507.8 72.63 0.630
+no async-chunk 32 3420.1 136.62 0.927
+Replica scaling. The three-GPU recipe duplicates talker and code2wav replicas to add downstream
+capacity while the thinker layout stays on one device (Table 7, Figure 10). At C=8, lower mean
+audio TTFP and RTF versus the two-GPU async Fixed-Len cell at the same concurrency indicate
+24
+
+===== PDF PAGE 25 =====
+vLLM-Omni Technical Report
+TTFP (ms)
+Audio RTF
+2250
+2000
+1750
+1500
+1250
+1000
+750
+500
+1.0
+0.8
+0.6
+0.4
+0.2
+8 16 24 32
+Concurrency C
+8 16 24 32
+Concurrency C
+Figure 10: Qwen3-Omni 3-GPU replica=2 Fixed-Len sweep: mean audio TTFP and RTF versus
+concurrency.
+that extra audio replicas relieve queueing in the mid-load regime where talker and code2wav were
+previously the bottleneck. At C=32, mean RTF is higher than on two GPUs despite replicas, which
+suggests thinker admission and cross-stage handoff dominate before additional code2wav copies
+help; TTFP and TPOT still climb as concurrent streams compete for the same upstream stages.
+Table 7: Talker/code2wav replica=2 on three H100s.
+C TTFT mean (ms) TTFP mean (ms) TPOT mean (ms) RTF mean
+8 130.6 486.5 8.0 0.190
+16 278.6 954.2 11.1 0.396
+24 324.7 1289.7 16.2 0.410
+32 911.6 2196.8 20.7 0.732
+5.3 TTS Serving
+TTS portfolio. Table 8 and Figure 11 evaluate Qwen3-TTS and Voxtral on Seed-TTS English
+texts. Each Qwen3-TTS cell is measured under two deployments of the same model: the default
+two-stage recipe, which runs the talker and the Code2Wav decoder as separate stages on two GPUs,
+and the fused single-stage profile (qwen3_tts_fused_single_gpu.yaml), in which the talker
+uses a streaming codec decoder and returns PCM on one GPU. Both deployments use MRv2. The
+fused profile is faster in every cell while using half the GPUs. On CustomVoice, it raises throughput
+from 81.1 to 111.6 audio-s/s at C=8 (1.38×) and reaches 612.1 audio-s/s at C=64, while lowering
+median TTFP at C=1 from 21.5 to 15.3 ms. Base voice-clone achieves gains of 1.24×at C=8
+and 1.66×at C=64. Its TTFP is higher than CustomVoice because cloning pulls reference-speaker
+conditioning through the Base path. The Base rows assume a server that has already processed
+the reference clips. On a freshly started server, the per-clip caches (waveform, speaker embed-
+ding, reference codes) are empty, and median TTFP at C=1 is about 131 ms for both deployments.
+CosyVoice3’s default deployment does not scale with load: throughput stays near 4.9 audio-s/s at
+every concurrency, so median TTFP grows to 51 s at C=64. The packed streaming profile batches
+Flow and HiFT decoding across requests and reaches 58.4 audio-s/s at C=8 and 78.4 at C=64
+(16×), with a median TTFP of 1.7 s at C=64. Whisper WER on 24 sampled outputs is 3.6% versus
+3.9% for the default. Under its default deployment, Higgs Audio v3 saturates near 29 audio-s/s from
+C=16 on, and median TTFP is 7.2 s at C=64. Its MRv2 profile keeps median TTFP between 80
+and 150 ms across the sweep and yields 311 audio-s/s at C=64 (10.7×), with a Whisper WER of
+4.9% compared to 5.3% for the default. Fish Speech S2 Pro behaves the same at C=1 under both
+deployments, but the default saturates at 10.4 audio-s/s from C=8 on. The high-concurrency profile
+reaches 40.4 audio-s/s at C=64 (3.9×) and cuts median TTFP there from 22.3 to 2.2 s, though its
+RTF still exceeds one at that load. Whisper WER is 3.9% versus 3.6% for the default. MOSS-TTS-
+Local ships three MRv2 profiles, all of which were measured. The basic MRv2 profile is slower than
+the default (144 vs. 181 audio-s/s at C=64), while the high-concurrency and low-latency profiles
+both exceed it. The low-latency profile reported in the table cuts median TTFP by 41–61% across
+25
+
+===== PDF PAGE 26 =====
+vLLM-Omni Technical Report
+TTFP (ms)
+Throughput (s/s)
+500
+400
+300
+200
+100
+0
+Base default
+Base fused
+CustomVoice default
+CustomVoice fused
+600
+500
+400
+300
+200
+100
+0
+Base default
+Base fused
+CustomVoice default
+CustomVoice fused
+0 10 20 30 40 50 60
+C
+oncurrency C
+0 10 20 30 40 50 60
+C
+oncurrency C
+Figure 11: Qwen3-TTS median audio TTFP and audio throughput versus concurrency on H200,
+default two-stage (dashed) and fused single-stage (solid), for Base voice-clone and CustomVoice
+default-voice.
+the sweep (285 to 145 ms at C=64), raises throughput to 239 audio-s/s, and has a Whisper WER
+of 3.6% versus 3.9% for the default. Voxtral-4B, served with its default two-GPU recipe, reaches
+74.5 ms median TTFP at C=1 and 43.4 audio-s/s at C=8.
+26
+
+===== PDF PAGE 27 =====
+vLLM-Omni Technical Report
+Table 8: TTS models on Seed-TTS English texts (NVIDIA H200). “Default” is each model’s default
+deployment; “opt.” is its opt-in optimized profile: the fused single-stage Qwen3-TTS pipeline on
+one GPU (PR #8259; the default uses two GPUs) and CosyVoice3 packed streaming (PRs #8224
+and #8420), and the Higgs Audio v3 MRv2 H200 profile (PR #8226), and the Fish Speech high-
+concurrency single-GPU profile (PRs #3773 and #8422), and the MOSS-TTS-Local MRv2 low-
+latency profile (PR #8213, without its optional MPS and multi-API-server launch settings); all four
+use one GPU in both deployments. Voxtral has no optimized profile.
+TTFP med. (ms) RTF med. audio s/s
+Model / task C default opt. default opt. default opt.
+Qwen3-TTS Base / clone 1 37.7 24.9 0.080 0.067 12.5 15.0
+Qwen3-TTS Base / clone 8 48.6 30.8 0.095 0.077 80.5 99.5
+Qwen3-TTS Base / clone 16 72.6 37.2 0.119 0.089 126.6 169.2
+Qwen3-TTS Base / clone 64 552.8 220.9 0.347 0.198 170.4 282.1
+Qwen3-TTS Custom / default 1 21.5 15.3 0.085 0.064 11.9 15.6
+Qwen3-TTS Custom / default 8 26.6 20.3 0.095 0.068 81.1 111.6
+Qwen3-TTS Custom / default 16 29.7 21.8 0.108 0.073 138.0 199.9
+Qwen3-TTS Custom / default 64 121.3 29.1 0.247 0.100 234.6 612.1
+Qwen3-TTS Custom / design 1 22.2 16.8 0.086 0.065 11.6 15.4
+Qwen3-TTS Custom / design 8 29.9 21.6 0.102 0.071 74.4 104.7
+CosyVoice3 / clone 1 445.9 325.8 0.250 0.067 4.0 14.8
+CosyVoice3 / clone 8 3324.9 529.1 1.657 0.129 4.7 58.4
+CosyVoice3 / clone 16 6974.5 746.9 3.265 0.205 4.8 77.1
+CosyVoice3 / clone 64 51145.9 1673.8 11.450 0.608 4.9 78.4
+Higgs Audio v3 / default 1 216.2 79.6 0.450 0.121 2.2 8.3
+Higgs Audio v3 / default 8 246.0 83.4 0.496 0.121 15.6 61.6
+Higgs Audio v3 / default 16 261.7 89.1 0.520 0.128 29.1 114.9
+Higgs Audio v3 / default 64 7208.8 148.2 1.879 0.175 29.1 311.0
+Fish Speech S2 Pro / clone 1 128.4 128.5 0.285 0.281 3.5 3.5
+Fish Speech S2 Pro / clone 8 1695.1 199.4 0.771 0.465 10.3 16.6
+Fish Speech S2 Pro / clone 16 4763.2 266.6 1.522 0.654 10.4 23.6
+Fish Speech S2 Pro / clone 64 22326.2 2166.0 5.214 1.466 10.4 40.4
+MOSS-TTS-Local / clone 1 47.0 27.6 0.087 0.075 11.5 13.4
+MOSS-TTS-Local / clone 8 95.1 44.0 0.144 0.115 40.1 66.3
+MOSS-TTS-Local / clone 16 140.5 55.1 0.176 0.145 88.1 105.7
+MOSS-TTS-Local / clone 64 285.2 145.2 0.313 0.219 181.1 239.2
+Voxtral-4B TTS 1 74.5 — 0.107 — 9.3 —
+Voxtral-4B TTS 8 117.3 — 0.180 — 43.4 —
+5.4 Image Generation
+Image generation. Table 9 covers Qwen-Image CI still and edit recipes. At 5122/20-step on
+one H100, mean latency near 2.4 s is the single-stream baseline; the step-execution sweep raises
+concurrency by batching denoising work across requests, so per-request latency grows while req/s
+increases because one GPU time-shares the same step loop. Four-GPU Ulysses2+CFG2 with Cache-
+DiT cuts the 5122 cell and the 15362/35-step cell by reusing cached step computations and sharding
+attention/CFG across devices, which shows up as lower latency and higher req/s at C=1 without
+changing the exported peak-memory band by orders of magnitude. Edit and layered rows in Table 10
+repeat the same Cache-DiT pattern on i2i workloads where conditioning tensors add work beyond
+plain text-to-image.
+27
+
+===== PDF PAGE 28 =====
+vLLM-Omni Technical Report
+Table 9: Qwen-Image still generation on H100 CI recipes.
+Config C Latency (s) req/s Peak mem (MiB)
+5122/20, 1×H100 1 2.41 0.415 55,121
+5122/20, step-exec 1 2.42 0.412 55,147
+5122/20, step-exec 2 2.99 0.671 55,148
+5122/20, step-exec 4 5.93 0.667 55,150
+5122/20, step-exec 8 9.66 0.816 55,152
+5122/20, 4×+Cache-DiT 1 1.60 0.559 55,291
+15362/35, 1×H100 1 23.60 0.042 65,118
+15362/35, Ulysses2+CFG2 1 8.22 0.121 54,501
+15362/35, 4×+Cache-DiT 1 5.20 0.192 64,839
+Table 10: Qwen-Image edit / layered single-device baselines (H100 recipes).
+Config Latency (s) req/s Peak mem (MiB)
+Edit 5122/20 i2i 8.84 0.113 58,572
+Edit 5122/20 +Cache-DiT 3.47 0.288 58,758
+Edit-2511 5122/20 (2 img) 13.84 0.072 57,610
+Edit-2511 5122/20 +Cache-DiT 3.59 0.278 58,075
+Layered 6402/20 14.21 0.070 63,225
+5.5 Video and World Models
+Video generation. Tables 11, 12, and 13 summarize Wan, Cosmos3, and MiniMax-H3 video cells
+on the freeze-day recipes. Wan2.2-I2V-A14B at 832×480/81 frames is compute-heavy on one H100;
+USP2 with HSDP slicing parallelizes spatial and temporal shards so the same schedule finishes
+faster (Table 11), while the higher-resolution 1280×720/121-frame USP2 point trades frame count
+and pixels for much longer E2E time. Cosmos3-Nano official-demo T2V, I2V, and V2V cluster near
+the same E2E latency on two H100s because they share the demo schedule and step count, whereas
+T2I is a separate shallow image head. MiniMax-H3 T2V/TI2V/T2V+DLO stay in a tight band on
+four H100s; V2V is far slower, which matches conditioning on an input video tensor in addition to
+text rather than text-only generation.
+Table 11: Wan2.2-I2V-A14B on H100.
+Config E2E mean (s) req/s
+832×480, 81f/4-step, 1× 26.20 0.038
+same, USP2+HSDP slicing 18.04 0.055
+1280×720, 121f/4-step, USP2 96.19 0.010
+Table 12: Cosmos3-Nano official-demo cells on 2×H100.
+Task Schedule E2E mean (s) req/s
+T2I 10242/4-step 0.83 1.211
+T2V 1280×720, 189f/4-step 28.88 0.035
+I2V 1280×720, 189f/4-step 28.07 0.036
+V2V 1280×720, 189f/4-step 28.17 0.036
+Table 13: MiniMax-H3 on 4×H100 (1344×768, 209 frames, 8 steps).
+Task E2E mean (s) req/s
+T2V 31.15 0.032
+T2V+DLO 30.75 0.033
+TI2V 32.53 0.031
+V2V 103.18 0.010
+28
+
+===== PDF PAGE 29 =====
+vLLM-Omni Technical Report
+5.6 Full Duplex
+Duplex and turn serving. Table 14 evaluates MiniCPM-o 4.5 on one H200 GPU using the default
+recipe (V1 runner, duplex session mode) and the protocol from the TTS table. The challenge series
+increases concurrency on a fixed Seed-TTS workload, raising mean TTFP from 433 ms at C=1 to
+1533 ms at C=8, mean RTF from 0.18 to 0.90, and throughput from 1.37 to 2.10 req/s. Whisper
+WER across 128 outputs at C=8 is 1.6%. The opt-in turn-mode MRv2 profile (PR #8222) runs
+faster on this same workload, reaching a 658 ms mean TTFP and 5.49 req/s at C=8. However, it
+does not stop reliably, appending unrelated speech after the target sentence in 13% of its outputs.
+This behavior increases WER to 12.9% (11.0% using the native chat template), so it is not reported
+as a result. The duplex Seed-TTS row at C=1 covers a single four-turn session on the realtime
+endpoint. Because real-time input audio paces the session, its RTF stays near one, and because req/s
+counts sessions, this row serves as a distinct test fixture instead of a direct concurrency comparison.
+These columns represent streaming health signals (TTFT/TTFP/RTF/throughput) rather than barge-
+in or admission-control protocol metrics.
+Table 14: MiniCPM-o 4.5 on one NVIDIA H200 (commit ee8fdab1d), default recipe (V1 runner,
+duplex session mode). Same warm protocol as Table 8; medians over three repetitions.
+Cell C TTFT mean (ms) TTFP mean (ms) RTF mean req/s
+challenge 1 96.5 433.3 0.180 1.368
+challenge 4 187.2 1028.9 0.487 1.949
+challenge 8 208.7 1533.4 0.895 2.100
+duplex 1 341.7 341.7 1.088 0.059
+6 Related Work
+LLM Serving Runtimes. Orca introduced iteration-level scheduling for autoregressive gen-
+eration, and PagedAttention coupled continuous batching with virtualized KV-cache manage-
+ment [70, 17]. SGLang extends this line with radix-prefix reuse and a runtime for structured
+language-model programs [18]. Sarathi-Serve uses chunked prefills to control decode interference,
+while DistServe separates prefill and decode to optimize goodput under independent latency objec-
+tives [71, 72]. Mooncake and EPD further develop KV-centric transfer and encoder–prefill–decode
+disaggregation [24, 25]. Enterprise stacks such as xLLM apply similar PD and EPD policies at
+the service layer, with global KV management and accelerator-specific engine optimizations [73].
+These systems optimize a single autoregressive decode loop or a multimodal encoder–LLM path
+whose generated output remains a token stream. They provide the scheduling, cache, and disag-
+gregation substrate for individual AR stages inside vLLM-Omni, but they do not define execution
+semantics across speech codecs, diffusion engines, and action generators in one request.
+Diffusion and Multimodal Generation Serving. Diffusion Transformers and flow-matching
+generators motivate specialized denoising runtimes for image and video synthesis [16]. Dif-
+fusers supplies a broad model execution stack, while xDiT focuses on parallel execution for large
+DiTs [19, 20]. SGLang-Diffusion treats denoising as a first-class serving problem distinct from LLM
+decode: it exposes denoising loops, CFG- and sequence-parallel execution, cache backends, and re-
+cent AR+DiT disaggregation for hybrid image generators [74, 55]. Within a single diffusion stage,
+step-reduction caches such as TeaCache and Cache-DiT reuse computation across denoising itera-
+tions [75, 76]. Multimodal LLM serving also disaggregates encoders from autoregressive prefill and
+decode [25, 73], but its product contract is still text output conditioned on images, audio, or video.
+Unified model families such as BAGEL interleave autoregressive understanding with diffusion-style
+visual generation inside one transformer stack [57]. Their serving needs therefore span both token
+decode and denoising, yet most existing stacks optimize only one side. vLLM-Omni composes
+diffusion and AR engines as stages and assigns cross-stage routing, streaming handoff, connector-
+backed transfer, and lifecycle management to the surrounding runtime rather than to any single
+backend.
+Multi-Stage Omni and Composite Serving. The closest line treats composite models as coor-
+dinated pipelines rather than monolithic graphs. vLLM-Omni introduced a stage graph with dis-
+29
+
+===== PDF PAGE 30 =====
+vLLM-Omni Technical Report
+aggregated AR, DiT, and other engines connected by user-defined transfer functions [21]. This re-
+port keeps that stage view but centers on an explicit orchestrator, replica pools, streaming progress,
+stage-level KV ownership, and session control on one control plane. SGLang-Omni applies a similar
+stage-oriented design on SGLang schedulers, with relay backends for tensor handoff and strong cov-
+erage of speech, ASR, and omni chat [22]. M* generalizes composition through Walk Graphs: re-
+quests execute as named walks over a computation graph, with a Conductor scheduling workers un-
+der Sequential, Parallel, Loop, and streaming-edge primitives [23]. It reports gains over prior omni
+stacks on BAGEL and Qwen3-Omni configurations, while optimizing graph-walk execution rather
+than the vLLM-integrated deploy overlays, OpenAI-compatible endpoints, and session-backed serv-
+ing emphasized here. Generic fabrics such as Ray Serve or Triton ensembles can connect arbitrary
+stages, but they leave speech TTFP, async_chunk overlap, stage KV transfer, and duplex admission
+as application concerns.
+Realtime, Robot, and Session-Oriented Serving. A second axis is interaction that outlives a sin-
+gle generate call. Realtime duplex speech models such as MiniCPM-o expose listen-while-speak
+semantics and turn-sensitive admission [27, 28]. World foundation models including Cosmos pre-
+dict future observations or video conditioned on past state [13]. Vision–language–action policies
+map perception and language to robot action chunks [14, 15, 67]. In practice these paths are often
+hosted as specialized realtime servers, model-specific demo scripts, or offline policy loops. OpenPI,
+for example, provides a websocket policy server and thin client for off-robot inference, but leaves
+batching, placement, and co-residency with other modalities to the operator [77]. vLLM-Omni in-
+stead treats lifecycle, state continuity, admission, and concurrent I/O as shared session concerns on
+the multi-stage runtime, then specializes the wire surface for duplex speech, conditional video, or
+OpenPI actions without forking the orchestrator.
+7 Conclusion
+This report described the architecture of vLLM-Omni as a stage-based serving runtime with an
+explicit orchestrator, specialized engines, OmniConnector transfer, intermediate-data management,
+and session control. The evaluation draws those measurements from the public multimodal nightly
+CI on NVIDIA H100, covering Qwen3-Omni speech serving, TTS, image and video diffusion,
+Cosmos3/MiniMax video cells, and MiniCPM-o duplex health metrics.
+Diffusion paged KV is now available on selected DiT pipelines under scheduler-managed block al-
+location, but coverage and cache-aware admission are still uneven across model families. Broader
+session workloads, closed-loop robot evaluation, and measurements across hardware platforms re-
+main future work.
+8 Contributions
+Core Contributors. Alex Brooks, Nick Cao, Weiqing Chen, Didan Deng, Yunyang Deng, Han Gao,
+Canlin Guo, Yongxiang Huang, Zeyu Huang, Ziming Huang, Minghui Jiang, Shunyang Li, Yueqian Lin,
+Hongsheng Liu, Weizhi Liu, Ruixiang Ma, Zifeng Mo, Tun Jian Tan, Cong Wang, Roger Wang, Yu Wang,
+Zhipeng Wang, Jared Wen, Haiyan Wu, Chendi Xue, Peiqi Yin, Yuanheng Zhao, Chenguang Zheng, Taichang
+Zhou, Jiangyun Zhu.
+We thank all contributors to the vLLM-Omni project.1
+References
+[1] [2] OpenAI, Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ahmad, Ilge Akkaya, Florencia Leoni
+Aleman, Diogo Almeida, Janko Altenschmidt, Sam Altman, et al. Gpt-4 technical report, 2023.
+Gemini Team, Rohan Anil, Sebastian Borgeaud, Jean-Baptiste Alayrac, Jiahui Yu, Radu Soricut, Johan
+Schalkwyk, Andrew M. Dai, Anja Hauth, Katie Millican, et al. Gemini: A family of highly capable
+multimodal models, 2023.
+1https://github.com/vllm-project/vllm-omni/graphs/contributors
+30
+
+===== PDF PAGE 31 =====
+vLLM-Omni Technical Report
+[3] [4] [5] [6] [7] [8] [9] [10] [11] [12] [13] [14] [15] [16] [17] [18] [19] [20] [21] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao,
+Chengen Huang, Chenxu Lv, et al. Qwen3 technical report, 2025.
+Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting He, Shuai Bai, Keqin Chen, Jialin Wang, Yang
+Fan, Kai Dang, et al. Qwen2.5-Omni technical report, 2025.
+Jin Xu, Zhifang Guo, Hangrui Hu, Yunfei Chu, Xiong Wang, Jinzheng He, Yuxuan Wang, Xian Shi,
+Ting He, Xinfa Zhu, et al. Qwen3-Omni technical report, 2025.
+Inclusion AI, Biao Gong, Cheng Zou, Chuanyang Zheng, Chunluan Zhou, Canxiang Yan, Chunxiang
+Jin, Chunjie Shen, Dandan Zheng, Fudong Wang, et al. Ming-omni: A unified multimodal model for
+perception and generation, 2025.
+Zhihao Du, Qian Chen, Shiliang Zhang, Kai Hu, Heng Lu, Yexin Yang, Hangrui Hu, Siqi Zheng, Yue
+Gu, Ziyang Ma, et al. Cosyvoice: A scalable multilingual zero-shot text-to-speech synthesizer based on
+supervised semantic tokens, 2024.
+Zhihao Du, Yuxuan Wang, Qian Chen, Xian Shi, Xiang Lv, Tianyu Zhao, Zhifu Gao, Yexin Yang,
+Changfeng Gao, Hui Wang, et al. Cosyvoice 2: Scalable streaming speech synthesis with large language
+models, 2024.
+Zhihao Du, Changfeng Gao, Yuxuan Wang, Fan Yu, Tianyu Zhao, Hao Wang, Xiang Lv, Hui Wang,
+Chongjia Ni, Xian Shi, et al. Cosyvoice 3: Towards in-the-wild speech generation via scaling-up and
+post-training, 2025.
+Chenfei Wu, Jiahao Li, Jingren Zhou, Junyang Lin, Kaiyuan Gao, Kun Yan, Sheng-ming Yin, Shuai Bai,
+Xiao Xu, Yilei Chen, et al. Qwen-Image technical report, 2025.
+Wan Team, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu, Haiming
+Zhao, Jianxiao Yang, et al. Wan: Open and advanced large-scale video generative models, 2025.
+Black Forest Labs, Stephen Batifol, Andreas Blattmann, Frederic Boesel, Saksham Consul, Cyril
+Diagne, Tim Dockhorn, Jack English, Zion English, Patrick Esser, et al. Flux.1 kontext: Flow matching
+for in-context image generation and editing in latent space, 2025.
+NVIDIA, Niket Agarwal, Arslan Ali, Maciej Bala, Yogesh Balaji, Erik Barker, Tiffany Cai, Prithvijit
+Chattopadhyay, Yongxin Chen, Yin Cui, et al. Cosmos world foundation model platform for physical ai,
+2025.
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael
+Rafailov, Ethan P. Foster, Pannag R. Sanketi, Quan Vuong, et al. OpenVLA: An open-source
+vision-language-action model. In Proceedings of the 8th Conference on Robot Learning (CoRL), pages
+2679–2713, 2024.
+NVIDIA, Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi "Jim"
+Fan, Yu Fang, Dieter Fox, Fengyuan Hu, et al. Gr00t n1: An open foundation model for generalist
+humanoid robots, 2025.
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision (ICCV), pages 4195–4205, 2023.
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E.
+Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving
+with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP),
+pages 611–626, 2023.
+Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao,
+Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, et al. SGLang: Efficient execution of structured
+language model programs. In Advances in Neural Information Processing Systems (NeurIPS), 2024.
+Patrick von Platen, Suraj Patil, Anton Lozhkov, Pedro Cuenca, Nathan Lambert, Kashif Rasul, Mishig
+Davaadorj, Dhruv Nair, Sayak Paul, William Berman, et al. Diffusers: State-of-the-art diffusion models.
+GitHub repository, 2022.
+Jiarui Fang, Jinzhe Pan, Xibo Sun, Aoyu Li, and Jiannan Wang. xdit: an inference engine for diffusion
+transformers (dits) with massive parallelism, 2024.
+Peiqi Yin, Jiangyun Zhu, Han Gao, Chenguang Zheng, Yongxiang Huang, Taichang Zhou, Ruirui Yang,
+Weizhi Liu, Weiqing Chen, Canlin Guo, et al. vLLM-Omni: Fully disaggregated serving for any-to-any
+multimodal models, 2026.
+31
+
+===== PDF PAGE 32 =====
+vLLM-Omni Technical Report
+[22] SGLang Team. SGLang-Omni: Multi-stage serving for omni, speech, and TTS models. Project
+documentation, 2026.
+[23] Atindra Jha, Naomi Sagan, Keisuke Kamahori, Irmak Sivgin, Rohan Sanda, Steven Gao, Mark
+Horowitz, Luke Zettlemoyer, Olivia Hsu, Jure Leskovec, et al. M*: A modular, extensible, serving
+system for multimodal models, 2026.
+[24] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang, Yongwei Wu, Weimin
+Zheng, and Xinran Xu. Mooncake: Trading more storage for less computation — a KVCache-centric
+architecture for serving LLM chatbot. In 23rd USENIX Conference on File and Storage Technologies
+(FAST 25), pages 155–170, 2025.
+[25] Gursimran Singh, Xinglu Wang, Yifan Hu, Timothy Yu, Linzi Xing, Wei Jiang, Zhefeng Wang, Xiaolong
+Bai, Yi Li, Ying Xiong, et al. Efficiently serving large multimodal models using EPD disaggregation. In
+Proceedings of the 42nd International Conference on Machine Learning (ICML), 2025.
+[26] Yongxiang Huang, Cheung Kawai, Jingan Zhou, Yingshu Chen, openYuanrong Team, and Xibin Wu.
+VeRL-Omni: Easy, Fast, and Stable RL Training for Diffusion and Omni-Modality Models.
+https://github.com/verl-project/verl-omni, 2026.
+[27] Junbo Cui, Bokai Xu, Chongyi Wang, Tianyu Yu, Weiyue Sun, Yingjing Xu, Tianran Wang, Zhihui He,
+Wenshuo Ma, Tianchi Cai, et al. Minicpm-o 4.5: Towards real-time full-duplex omni-modal interaction,
+2026.
+[28] Rajarshi Roy, Jonathan Raiman, Sang-gil Lee, Teodor-Dumitru Ene, Robert Kirby, Sungwon Kim,
+Jaehyeon Kim, and Bryan Catanzaro. Personaplex: Voice and role control for full duplex conversational
+speech models, 2026.
+[29] NVIDIA. NVIDIA Nemotron voicechat. Model release, 2026.
+[30] Inclusion AI, Bowen Ma, Cheng Zou, ChengKun Du, Canxiang Yan, Chunxiang Jin, Chunjie Shen,
+Chenyu Lian, Chengxiang Fan, Dandan Zheng, et al. Ming-flash-omni: A sparse, unified architecture for
+multimodal perception and generation, 2026.
+[31] MiMo Core Team, Dong Zhang, Gang Wang, Jinlong Xue, Kai Fang, Liang Zhao, Rui Ma, Shuhuai Ren,
+Shuo Liu, Tao Guo, et al. Mimo-audio: Audio language models are few-shot learners, 2025.
+[32] Wenfu Wang, Chenxing Li, Liqiang Zhang, Yiyang Zhao, Yuxiang Zou, Hanzhao Li, Mingyu Cui, Hao
+Zhang, Kun Wei, Le Xu, et al. Covo-audio technical report, 2026.
+[33] Jaeik Kim, Woojin Kim, Jihwan Hong, Yejoon Lee, Sieun Hyeon, Mintaek Lim, Yunseok Han, Dogeun
+Kim, Hoeun Lee, Hyunggeun Kim, et al. Dynin-omni: Omnimodal unified large diffusion language
+model, 2026.
+[34] Hangrui Hu, Xinfa Zhu, Ting He, Dake Guo, Bin Zhang, Xiong Wang, Zhifang Guo, Ziyue Jiang,
+Hongkun Hao, Zishan Guo, et al. Qwen3-TTS technical report, 2026.
+[35] Shijia Liao, Yuxuan Wang, Songting Liu, Yifan Cheng, Ruoyi Zhang, Tianyu Li, Shidong Li, Yisheng
+Zheng, Xingwei Liu, Qingzheng Wang, et al. Fish audio s2 technical report, 2026.
+[36] Mistral-AI, Alexander H. Liu, Alexis Tacnet, Andy Ehrenberg, Andy Lo, Chen-Yo Sun, Guillaume
+Lample, Henry Lagarde, Jean-Malo Delignon, Jaeyoung Kim, et al. Voxtral tts, 2026.
+[37] Boson AI. Higgs TTS 2. Technical blog, 2025.
+[38] Siyi Zhou, Yiquan Zhou, Yi He, Xun Zhou, Jinchao Wang, Wei Deng, and Jingchen Shu. Indextts2: A
+breakthrough in emotionally expressive and duration-controlled auto-regressive zero-shot text-to-speech,
+2025.
+[39] Yitian Gong, Botian Jiang, Yiwei Zhao, Yucheng Yuan, Kuangwei Chen, Yaozhou Jiang, Cheng Chang,
+Dong Hong, Mingshu Chen, Ruixiao Li, et al. Moss-tts technical report, 2026.
+[40] Jiayan Cui, Zhihan Yang, Naihan Li, Jiankun Tian, Xingyu Ma, Yi Zhang, Guangyu Chen, Runxuan
+Yang, Yuqing Cheng, Yizhi Zhou, et al. Glm-tts technical report, 2025.
+[41] Han Zhu, Lingxuan Ye, Wei Kang, Zengwei Yao, Liyong Guo, Fangjun Kuang, Zhifeng Han, Weiji
+Zhuang, Long Lin, and Daniel Povey. Omnivoice: Towards omnilingual zero-shot text-to-speech with
+diffusion language models, 2026.
+32
+
+===== PDF PAGE 33 =====
+vLLM-Omni Technical Report
+[42] Yixuan Zhou, Guoyang Zeng, Xin Liu, Xiang Li, Renjie Yu, Ziyang Wang, Runchuan Ye, Weiyue Sun,
+Jiancheng Gui, Kehan Li, et al. Voxcpm: Tokenizer-free tts for context-aware speech generation and
+true-to-life voice cloning, 2025.
+[43] Zach Evans, Julian D. Parker, CJ Carr, Zack Zukowski, Josiah Taylor, and Jordi Pons. Stable audio open,
+2024.
+[44] Image Team, Huanqia Cai, Sihan Cao, Ruoyi Du, Peng Gao, Aiming Hao, Steven Hoi, Zhaohui Hou,
+Shijie Huang, Dengyang Jiang, et al. Z-image: An efficient image generation foundation model with
+single-stream diffusion transformer, 2026.
+[45] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe Penna,
+and Robin Rombach. Sdxl: Improving latent diffusion models for high-resolution image synthesis, 2023.
+[46] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi,
+Dominik Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for
+high-resolution image synthesis. In International Conference on Machine Learning (ICML), 2024.
+[47] Meituan LongCat Team, Hanghang Ma, Haoxian Tan, Jiale Huang, Junqiang Wu, Jun-Yan He, Lishuai
+Gao, Songlin Xiao, Xiaoming Wei, Xiaoqi Ma, et al. Longcat-image technical report, 2025.
+[48] Guo-Hua Wang, Liangfu Cao, Tianyu Cui, Minghao Fu, Xiaohao Chen, Pengxin Zhan, Jianshan Zhao,
+Lan Li, Bowen Fu, Jiaqi Liu, et al. Ovis-image technical report, 2025.
+[49] Jiaxiang Liu, Zhida Feng, Pengyu Zou, Zhenyu Qian, Tianrui Zhu, Jun Xia, Yuehu Dong, Yanzheng Lin,
+Honglin Xiong, Anqi Chen, et al. Ernie-image technical report, 2026.
+[50] Chenyuan Wu, Pengfei Zheng, Ruiran Yan, Shitao Xiao, Xin Luo, Yueze Wang, Wanli Li, Xiyan Jiang,
+Yexin Liu, Junjie Zhou, et al. Omnigen2: Towards instruction-aligned multimodal generation, 2026.
+[51] Qi Cai, Jingwen Chen, Yang Chen, Yehao Li, Fuchen Long, Yingwei Pan, Zhaofan Qiu, Yiheng Zhang,
+Fengbin Gao, Peihan Xu, et al. Hidream-i1: A high-efficient image generative foundation model with
+sparse diffusion transformer, 2025.
+[52] Krea. Krea 2 technical report. Technical report, 2026.
+[53] Guoxuan Chen, Chufeng Xiao, Haoran Yang, Siyue Xie, Binxiao Huang, Ming Zhang, Cheuk Him
+Chau, Xinyu Fu, Yingzhao Lian, Tom S. Y. Li, et al. Boogu-image-0.1: Boosting open agentic
+multimodal generation via understanding under a minimal budget, 2026.
+[54] NextStep Team, Chunrui Han, Guopeng Li, Jingwei Wu, Quan Sun, Yan Cai, Yuang Peng, Zheng Ge,
+Deyu Zhou, Haomiao Tang, et al. Nextstep-1: Toward autoregressive image generation with continuous
+tokens at scale, 2025.
+[55] Z.AI. Glm-image: Auto-regressive for dense-knowledge and high-fidelity image generation, 2026.
+[56] Tencent Hunyuan Foundation Model Team. Hunyuanimage 3.0 technical report, 2026.
+[57] Chaorui Deng, Deyao Zhu, Kunchang Li, Chenhui Gou, Feng Li, Zeyu Wang, Shu Zhong, Weihao Yu,
+Xiaonan Nie, Ziang Song, et al. Emerging properties in unified multimodal pretraining, 2025.
+[58] Tao Shen, Xin Wan, Taicai Chen, Rui Zhang, Junwen Pan, Dawei Lu, Fanding Lei, Zhilin Lu, Yunfei
+Yang, Chen Cheng, et al. Mammothmoda2: A unified ar-diffusion framework for multimodal
+understanding and generation, 2025.
+[59] Haiwen Diao, Penghao Wu, Hanming Deng, Jiahao Wang, Shihao Bai, Silei Wu, Weichen Fan, Wenjie
+Ye, Wenwen Tong, Xiangyu Fan, et al. Sensenova-u1: Unifying multimodal understanding and
+generation with neo-unify architecture, 2026.
+[60] Yoav HaCohen, Benny Brazowski, Nisan Chiprut, Yaki Bitterman, Andrew Kvochko, Avishai
+Berkowitz, Daniel Shalem, Daphna Lifschitz, Dudu Moshe, Eitan Porat, et al. Ltx-2: Efficient joint
+audio-visual foundation model, 2026.
+[61] Junsong Chen, Yuyang Zhao, Jincheng Yu, Ruihang Chu, Junyu Chen, Shuai Yang, Xianbang Wang,
+Yicheng Pan, Daquan Zhou, Huan Ling, et al. Sana-video: Efficient video generation with block linear
+diffusion transformer, 2025.
+[62] Bing Wu, Chang Zou, Changlin Li, Duojun Huang, Fang Yang, Hao Tan, Jack Peng, Jianbing Wu,
+Jiangfeng Xiong, Jie Jiang, et al. Hunyuanvideo 1.5 technical report, 2025.
+33
+
+===== PDF PAGE 34 =====
+vLLM-Omni Technical Report
+[63] [64] [65] [66] [67] [68] [69] [70] [71] [72] [73] Shenghai Yuan, Yuanyang Yin, Zongjian Li, Xinwei Huang, Xiao Yang, and Li Yuan. Helios: Real
+real-time long video generation model, 2026.
+Shuailei Ma, Jiaqi Liao, Xinyang Wang, Jingjing Wang, Chaoran Feng, Zijing Hu, Chong Bao, Zichen
+Xi, Yuqi Gan, Weisen Wang, et al. Scaling mixture-of-experts video pretraining for embodied
+intelligence, 2026.
+MiniMax. MiniMax H3: An open model breaking the boundaries between tasks and modalities.
+Technical blog, 2026.
+Fengyi Fu, Mengqi Huang, Shaojin Wu, Yunsheng Jiang, Yufei Huo, Hao Li, Yinghang Song, Fei Ding,
+Jianzhu Guo, Qian He, et al. Lance: Unified multimodal modeling by multi-task synergy, 2026.
+Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan Gao, Sihyun Yu, George Kurian, Suneel
+Indupuru, You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World action models are zero-shot
+policies, 2026.
+Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai,
+Lachy Groom, Karol Hausman, Brian Ichter, et al. π0: A vision-language-action flow model for general
+robot control, 2026.
+Junhao Cai, Zetao Cai, Jiafei Cao, Yilun Chen, Zeyu He, Lei Jiang, Hang Li, Hengjie Li, Yang Li, Yufei
+Liu, et al. Internvla-a1: Unifying understanding, generation and action for robotic manipulation, 2026.
+Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. Orca: A
+distributed serving system for transformer-based generative models. In 16th USENIX Symposium on
+Operating Systems Design and Implementation (OSDI 22), pages 521–538, 2022.
+Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav S. Gulavani,
+Alexey Tumanov, and Ramachandran Ramjee. Taming throughput-latency tradeoff in LLM inference
+with Sarathi-Serve. In 18th USENIX Symposium on Operating Systems Design and Implementation
+(OSDI 24), pages 117–134, 2024.
+Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang.
+DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In
+18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 24), pages 193–210,
+2024.
+Tongxuan Liu, Tao Peng, Peijun Yang, Xiaoyang Zhao, Xiusheng Lu, Weizhe Huang, Zirui Liu, Xiaoyu
+Chen, Zhiwei Liang, Jun Xiong, et al. xLLM technical report, 2026.
+[74] SGLang Team. SGLang-Diffusion: High-performance serving for diffusion and hybrid AR+DiT models.
+Project documentation, 2026.
+[75] Feng Liu, Shiwei Zhang, Xiaofeng Wang, Yujie Wei, Haonan Qiu, Yuzhong Zhao, Yingya Zhang,
+Qixiang Ye, and Fang Wan. Timestep embedding tells: It’s time to cache for video diffusion model. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages
+7353–7363, 2025.
+[76] DefTruth. cache-dit: A pytorch-native and flexible inference engine with hybrid cache acceleration and
+parallelism for dits. Open-source software, 2025.
+[77] Physical Intelligence. OpenPI: Open-source robot policy models and remote inference. Open-source
+software, 2025.
+34

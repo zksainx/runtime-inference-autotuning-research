@@ -1,0 +1,2637 @@
+Source: 75_Duopra_arxiv_v1.pdf
+Pages: 27
+
+===== PDF PAGE 1 =====
+arXiv:2611.25773v1 [cs.AI] 19 Nov 2026
+Duopra: From Full-Duplex Conversation to Full-Duplex Agency
+Chiyu Chen1,2* Pengzhou Cheng3* Yuezhao Ma1 Xiaocheng Li1 Can Liu1
+Haonan Hu2 Yao Yao1 Yifei Yang1 Yijie Lu1 Taolei Wang1 Yansi Li1
+Muhuan Wu4 Chenglu Sun2† Gongshen Liu1‡ Zhuosheng Zhang1‡
+1Shanghai Jiao Tong University 2Tencent 3Shanghai University 4University of Bristol
+{chenchiyu, ma_yuezhao, orangeade, liucan1013, yaoyao27, yifeiyang,
+luyj16, sjtuwtl, yansi_li, zhangzs, lgshen}@sjtu.edu.cn
+{chiyuuuchen, rubenhnhu, clivesun}@tencent.com chengpz@shu.edu.cn
+Project Page | GitHub | Hugging Face
+Abstract
+Full-duplex interaction models exhibit strong
+conversational agency, enabling natural, low-
+latency turn-taking, backchannels, and inter-
+ruptions. However, completing tasks further
+requires task agency: timely tool invocation
+and argument revision following user correc-
+tions. Frontend–backend agents separate ini-
+tiation from execution: the frontend decides
+whether and what to request, while the back-
+end determines how. Execution can be of-
+floaded, but unsent requests cannot be exe-
+cuted, and incomplete ones can misdirect the
+backend. On Full-Duplex-Bench v3 (FDB
+v3), most failures of Realtime-Venus-Audio +
+Harness in our streaming pipeline occur be-
+fore a domain tool executes. We introduce
+Duopra, a full-duplex interaction model that
+learns task execution alongside conversational
+control. Duopra treats the backend as a tool,
+accepting a self-contained natural-language re-
+quest. Direct calls and backend delegation
+share an action interface and requirements for
+faithful initiation and correct execution. Its
+three-stage training combines protocol SFT,
+full-duplex RL rewarding timely and complete
+execution, and projector-only repair of talker
+conditioning after thinker updates. With the
+same backend, Pass@1 rises from 4.7% to
+44.7%; Duopra achieves 47.7% calling tools
+directly (26.0% after SFT) and 49.3% with a
+DeepSeek backend. It improves three FDB
+v1.0 takeover rates over the base model. These
+results show that task agency can coexist with
+key conversational agency.
+1 Introduction
+Full-duplex interaction models handle pauses,
+backchannels, turn-taking and interruptions, ex-
+hibiting conversational agency: deciding when
+* Equal contribution. Work done during Chiyu Chen’s in-
+ternship at Tencent.
+† Project lead.
+‡ Corresponding authors.
+to listen, speak, stop or resume (Défossez et al.,
+2024; Cui et al., 2026; Lin et al., 2025a, 2026c).
+Tool use adds task agency: deciding when to act,
+preserving the user’s latest intent and complet-
+ing the requested steps (Yao et al., 2025a; Lin
+et al., 2026a). Full-duplex agency requires coor-
+dinating these decisions as speech and execution
+results arrive. Frontend–backend agents address
+task agency through a conversational frontend that
+sends natural-language requests to a tool-using
+backend (Venus Team (Ant Group), Tsinghua Uni-
+versity, 2026; Huang et al., 2026; Hu et al., 2026).
+We ask: What limits task success in frontend–
+backend agents, and how can a full-duplex inter-
+action model acquire reliable task agency?
+In this architecture, the frontend must still turn
+an evolving request into an executable task. It
+must determine whether information is sufficient,
+incorporate corrections, and initiate a request that
+preserves the required values and steps. Failures at
+this stage can prevent an otherwise capable back-
+end from acting. When tool schemas are available
+only to the backend, the frontend must also convey
+the request without direct access to the tools’ argu-
+ment requirements, potentially introducing addi-
+tional clarification and execution delays. Figure 1
+illustrates these demands with a real scenario from
+Full-Duplex-Bench v3 (FDB v3; Lin et al., 2026a):
+the user changes both the product and quantity,
+while adding the item requires a result from the
+preceding search.
+We investigate this issue on FDB v3. In our
+streaming pipeline, Realtime-Venus-Audio (RV-
+Audio) with its Harness, denoted RV-Audio +
+Harness, hands off requests to the backend in
+11.0% of sessions and passes 4.7%. Holding those
+hand-offs fixed caps success at this 11.0% hand-
+off ceiling, even with perfect backend execution
+(Section 5.3). The result identifies limited initi-
+ation in this configuration, rather than a general
+1
+
+===== PDF PAGE 2 =====
+(a) Frontend–backend separation Search for a laptop… the frontend knows what to do; only the backend knows how Wait, a tablet. Add 2 to the cart… 4 hand-offs
+Actually, just 1.
+User
+Let me check. OK, a tablet. Done, it's $99.
+Frontend
+no schemas
+1
+2
+3
+4
+"Find a laptop."
+tool schemas
+"Make it a tablet."
+thinking…
+"Add 2 to the cart."
+thinking…
+"Make it 1."
+thinking…
+thinking…
+Backend
+Tools
+search_products
+add_to_cart …
+↶ undo
+search_products(laptop tablet)
+→ tablet_001, …
+↶ undo
+add_to_cart(tablet_001, 2 1)
+→ 1 tablet in the cart
+(b) Duopra (ours) Search for a laptop… the frontend sees the tool schemas, query(task) included, and decides for itself Wait, a tablet. Add 2 to the cart… Actually, just 1.
+0 hand-offs
+User
+Sure, searching. OK, a tablet. Adding two. Done, it's $99.
+Frontend
+tool schemas
+Tools
+search_products
+add_to_cart …
+query(task)
+↶ undo
+search_products(laptop tablet)
+→ tablet_001, …
+↶ undo
+add_to_cart(tablet_001, 2 1)
+→ 1 tablet in the cart
+Figure 1: Frontend responsibility in an evolving FDB v3 request (ecommerce_19; schematic). Execution can be of-
+floaded, but initiating a faithful request remains a frontend responsibility. The user corrects both the product (laptop
+to tablet) and the quantity (two to one); add_to_cart depends on the product ID returned by search_products.
+(a) When domain schemas are available only to the backend, the frontend may need successive hand-offs to convey
+the evolving request, making it harder to preserve corrections and tool dependencies. (b) With schemas visible,
+Duopra can issue the corrected domain-tool calls directly without a hand-off, while query(task) remains available.
+Crossed-out values and curved arrows denote superseded requests. Table 16(a) reports an observed delegated suc-
+cess on this request.
+limit on delegation.
+The frontend therefore needs task agency: ex-
+ecution can be offloaded, but initiating a faithful
+request remains a frontend responsibility. Learn-
+ing this competence requires coordinating conver-
+sation with execution: the frontend must act when
+information is sufficient, incorporate corrections,
+and complete dependent steps. Moreover, updat-
+ing the language model (the thinker) can alter the
+hidden states that condition the speech generator
+(the talker) and degrade intelligibility.
+We introduce Duopra, a full-duplex interac-
+tion model built on RV-Audio that controls con-
+versation and emits private tool actions. It repre-
+sents the backend as query(task), a tool with a
+self-contained natural-language argument, so di-
+rect calls and delegation share an action inter-
+face and execution criteria. Its training proceeds
+in three stages: protocol supervised fine-tuning
+(SFT) teaches schema-based calling and clarifica-
+tion; full-duplex reinforcement learning (RL) re-
+wards timely, complete and grounded execution;
+and projector-only repair realigns talker condition-
+ing after thinker updates.
+Duopra improves task completion through both
+direct execution and backend delegation; with the
+same Qwen3-8B backend, it raises Pass@1 from
+4.7% to 44.7%. Its takeover rates for turn-taking,
+pauses and interruptions on FDB v1.0 (Lin et al.,
+2025a) all improve over the base model, showing
+that task learning can coexist with turn-taking con-
+trol, although spontaneous backchanneling is not
+retained.
+Our main contributions are:
+1. We formalize full-duplex agency as joint con-
+versational and task decisions, and analyze
+frontend initiation, argument fidelity and task
+completion.
+2. We introduce Duopra, a full-duplex interac-
+tion model that learns direct tool use and
+represents backend delegation as a natural-
+language-argument tool in the same action in-
+terface.
+3. We develop a three-stage procedure com-
+bining protocol SFT, execution-based full-
+duplex RL and projector-only repair, and
+evaluate task gains together with conversa-
+tional and speech changes.
+2 Related Work
+Full-duplex interaction systems. Full-duplex
+models listen while speaking, requiring continu-
+2
+
+===== PDF PAGE 3 =====
+ous decisions about when to respond, yield or re-
+main silent (Skantze, 2021). dGSLM models text-
+less two-channel dialogue (Nguyen et al., 2023),
+while Moshi adds an inner text monologue to par-
+allel audio streams (Défossez et al., 2024) and
+SyncLLM synchronizes generation with a real-
+world clock (Veluri et al., 2024). Other systems
+adapt pretrained LLMs to duplex speech (Wang
+et al., 2025; Hu et al., 2025; Yu et al., 2025b;
+Yao et al., 2025b; Chen et al., 2025; Fang et al.,
+2026; Cui et al., 2026). The FDB series evaluates
+pauses, backchannels, turn-taking, interruptions,
+overlap and multi-turn dialogue (Lin et al., 2025a,
+2026c,b), with v3 extending evaluation to tool use
+on real, disfluent speech (Lin et al., 2026a).
+Frontend–backend agents. Delegation sepa-
+rates ongoing conversation from asynchronous
+task execution. Realtime-Venus executes each
+<delegate> request in its asynchronous Harness
+runtime (Venus Team (Ant Group), Tsinghua Uni-
+versity, 2026), JoyAI-VL-Interaction chooses ev-
+ery second among speaking, silence and delega-
+tion (Yao et al., 2026), and DuplexOmni con-
+nects the frontend to a pluggable thinking layer
+(Huang et al., 2026). Hu et al. (2026) train a
+speech frontend to emit a delegation token and
+forward streaming ASR transcripts to a text back-
+end. SALMONN-duo learns when to answer di-
+rectly or invoke an asynchronous backend, using
+cost-aware RL to balance performance and back-
+end use (Yu et al., 2026), while DuplexAgent-RSI
+improves the delegation harness from interaction
+traces (Shen et al., 2026). Task success in this set-
+ting depends on both the frontend’s requests and
+the backend’s execution.
+Direct tool use and hybrid routing. Speech
+frontends can call tools directly, extending their
+role beyond conversation and delegation. GPT-
+Realtime supports asynchronous function call-
+ing (OpenAI, 2025); NemotronLabs VoiceChat
+and Qwen-Audio-3.1-Realtime also support agen-
+tic voice interaction (Balam et al., 2026; Bao
+et al., 2026). DuplexSLA coordinates speech,
+language and action (Zhang et al., 2026), while
+SHANKS initiates tool calls during user speech
+(Chiang et al., 2026). Qwen-Audio-Agent pro-
+vides a harness supporting direct tool calls and
+spawn_thinking delegation (Deng et al., 2026).
+Duopra studies how the full-duplex frontend
+learns to initiate faithful execution, through either
+native calls or delegation, and analyzes the result-
+ing task failures.
+Post-training for spoken agents. Speech post-
+training targets semantic quality through user in-
+teractions and AI feedback (Wu et al., 2025a; Lin
+et al., 2025b), and conversational behavior through
+preference optimization (Fang et al., 2026) and RL
+(Ohashi et al., 2026; Hsiao et al., 2026; Li et al.,
+2026). Qwen-Audio-3.1-Realtime uses GRPO for
+tool use and aligns whether and when to speak or
+act (Bao et al., 2026). Duopra trains task execution
+using time-anchored deadlines and outcome tiers.
+It then updates only the thinker–talker projector to
+address speech degradation, with regularization to-
+ward its original weights (Li et al., 2018).
+Appendix G reviews broader work on tool learn-
+ing, spoken evaluation, asynchronous execution
+and information sufficiency.
+3 Full-Duplex Agency
+Section 1 asks what limits task success in
+frontend–backend agents and how a full-duplex in-
+teraction model can acquire reliable task agency.
+To make this question precise, we model the fron-
+tend as one streaming policy whose actions de-
+pend on the tools it can call. Backend delegation
+and direct tool calling then become settings of one
+model, and information sufficiency and task suc-
+cess are defined independently of which compo-
+nent executes a call.
+One policy for speech and action. User audio
+arrives in units x1,x2,...of length ∆. At unit t,
+the frontend reads xt and the observations et in-
+jected by then, which hold the schemas of the
+tools it can call and the results of its earlier calls,
+and emits yt = (mt,wt,at): a turn state mt ∈
+{listen,speak}, text tokens wt, which are voiced,
+and a possibly empty private action at, which is
+never voiced. The policy is causal:
+πθ(yt |x≤t, e≤t, y<t). (1)
+Conversational agency decides mt and wt:
+when to listen, speak, stop or resume through
+pauses, backchannels and interruptions. Task
+agency decides at, which tool to call with which
+arguments, and the part of wt that serves the re-
+quest: asking for a missing value and reporting
+what a call returned. Full-duplex agency is mak-
+ing both decisions well in one causal policy.
+3
+
+===== PDF PAGE 4 =====
+Tools and exposures. Each domain tool f ∈
+F has a JSON schema with required and op-
+tional arguments, and the backend agent B is
+one more tool, query(task), whose argument is
+a self-contained natural-language task that B ex-
+ecutes with its own tools FB (Appendix C). The
+frontend calls a tool f from its set T ⊆ F∪
+{query}through one action, call(f,args); an
+auxiliary select action retrieves further schemas
+in T. Request-based delegation, through which
+frontend–backend agents such as Realtime-Venus
+hand the backend a request, exposes only the back-
+end (T= {query}, with the domain tools in FB);
+direct calling exposes the domain tools (T= F);
+and their union exposes both. We call these three
+tool exposures Backend, Direct and Both. Under
+Both, the model chooses the route through this in-
+terface, without a separate dispatcher; execution
+is checked against the same required domain calls
+(Section 5.3).
+Information sufficiency. A call is justified only
+if each of its required arguments has a source: the
+user’s speech, in which the last correction is final
+(in Figure 1, one tablet rather than two laptops);
+the result of an earlier call; or the session context
+with the defaults it specifies. If a required value
+has no source, the frontend should ask for the miss-
+ing items only and act once they are given; missing
+optional arguments take their defaults. The crite-
+rion is the same for both routes. A delegated task
+must preserve the latest known values and required
+steps, while identifying any values to be supplied
+by earlier tool results. The frontend uses the back-
+end descriptions actually exposed in its context
+(Appendix C).
+Success criteria. Each request has gold calls C∗
+,
+possibly dependent on earlier results or conditions.
+Task success requires (i) calls: the calls executed
+by the frontend or backend match C∗, with all nor-
+malized arguments correct and no call missing or
+extra; (ii) grounding: the spoken answer rests only
+on returned observations and covers the request;
+and (iii) timeliness: if information is sufficient, the
+frontend acts within kact units after the request
+ends, and otherwise asks only for missing items.
+Conversational control requires (iv) that the fron-
+tend take the turn when the user finishes but not
+in pauses, stop within kstop units of an interrup-
+tion’s onset, and continue through backchannels
+and background speech.
+Initiation, execution and control. On FDB v3,
+every session holds one request that needs at least
+one call. Under request-based delegation, a do-
+main tool runs only after the frontend calls query,
+so Pass@1 factors into the share of sessions with
+such a hand-off, which the frontend alone decides,
+and the pass rate of these sessions, which depends
+on both the task the frontend writes and the back-
+end that executes it. However strong the backend,
+Pass@1 cannot exceed the hand-off share, which
+we call the hand-off ceiling: no backend can ex-
+ecute a request that was never sent. Learning to
+act may also affect conversation: one policy de-
+cides (mt,wt) and at, so training it to act can
+change its conversational control (iv) and, because
+its speech is voiced from its internal states, the in-
+telligibility of that speech. Duopra (Section 4) im-
+plements this policy with domain tools and query
+in the same action space, and Section 5 evaluates
+its task success together with these conversational
+and speech effects.
+4 Duopra
+Duopra is a full-duplex interaction model built on
+RV-Audio (Venus Team (Ant Group), Tsinghua
+University, 2026). It replaces the base model’s pri-
+vate free-text delegation requests with structured
+JSON actions. Figure 2 outlines the three training
+stages.
+4.1 Unified Action Space
+Duopra retains the base model’s streaming loop.
+In each 1-s unit, the language model, or thinker,
+generates duplex control tokens and public text
+wt. The <|listen|> and <|speak|> tokens rep-
+resent the turn state mt in Eq. (1). The speech
+generator, or talker, voices the text conditioned
+on the thinker’s hidden states (Xu et al., 2025).
+To act within the same stream, Duopra encodes
+at in Eq. (1) as JSON in the thinker’s private
+<delegate> span. Duopra uses a select action to
+retrieve tool schemas and a call action to invoke
+an exposed tool. The runtime validates each call
+and inserts its result as a <backend> observation
+at the first unit boundary after the result returns.
+The backend is one more tool: Duopra dele-
+gates through the same call operation by invok-
+ing query. It supplies a natural-language task
+description that contains the user’s latest values,
+requested steps, and dependencies. Appendix C
+specifies the training and evaluation interfaces.
+4
+
+===== PDF PAGE 5 =====
+Stage 1 Protocol SFT
+Thinker token! emb
+units 1–2 unit 3 unit 4 unit 6
+"Is my flight CA1701 delayed tomorrow?"
++
+𝑐 ! Talker
+𝑃 !"
+ℎ!
+→ Duopra-SFT
+input
+(no loss)
+output
+(loss)
+tool schemas {…"delay_minutes":20…}
+<|listen|> <|listen|> <|speak|>
+<|speak|>
+<|speak|>
+Let me check.
+…"tool":"flight.status"…
+…
+It's twenty minutes…
+Stage 2 Full-duplex RL
+Thinker
+token! emb
+Environment Scripted user user
+𝐺 = 8 rollouts per session
+"Um, wait, is my flight late tomorrow?"
+𝜋%&' reference
++
+𝑐 ! Talker
+Twenty minutes late.
+LoRA
+𝑃 !"
+agent
+ℎ!
+𝑦# tokens, actions
+𝑥# , 𝑒# audio, results
+→ Duopra-RL
+runtime Backend agent
+call: 𝑓 = query
+frozen LLM, temp. 0
+Simulated tools
+call: 𝑓 ∈ ℱ
+injected at a unit boundary
+Scorer
+rules + LLM judge,
+time-anchored → 𝑟 $
+Dr. GRPO
+𝐴$ = 𝑟 $− mean( 𝑟 (
+KL penalty to 𝜋%&'
+Stage 3 Projector repair
+Thinker token! emb
+cached hidden states
+L2norm
++
+𝑐 ! Talker
+original thinker ℎ!
+)%*+ 𝑃 !"
+𝑢!
+, target
+𝑃 !
+L2norm
+/
+ℒ = 1 − cos(𝑢!
+, 𝑢!
+,)
+ℎ!
+Duopra-RL thinker ℎ!
+-. 𝑃 !
+/
+𝑢!
+→ Duopra
+trained frozen <|speak|> duplex control token {…} private action (never voiced) {…} observation parameter update
+Figure 2: Duopra’s three training stages on RV-Audio (hj: thinker hidden state at spoken-token position j; Pϕ0 , Pϕ:
+base and Stage-3 projectors; cj: talker conditioning). Stage 1 trains the thinker on unit-level sessions and yields
+Duopra-SFT (Table 5). Stage 2 trains a thinker LoRA with Dr. GRPO in the sandbox of Section 4.3; Stage 2a
+yields Duopra-RL1 and Stage 2b yields Duopra-RL. Stage 3 freezes the Duopra-RL thinker and trains only its
+projector, producing the final Duopra model.
+4.2 Stage 1: Protocol Supervised Fine-Tuning
+In Stage 1, we fine-tune the thinker on a mixture of
+tool-use demonstrations and capability-retention
+dialogues, represented as streams of 1-s units (Ap-
+pendix B). The tool-use demonstrations include
+listening, asking for missing required values, re-
+trieving schemas, issuing structured calls, and re-
+porting tool results. In the flight-status example
+in Table 5, the private call and the public answer
+occupy separate units, with the tool result arriving
+before the answer.
+For a demonstration d, let z∗
+j be the reference
+thinker token at position j and H∗
+j the stream
+prefix available at that position. The prefix in-
+cludes user audio, observations (tool schemas and
+results), boundary tokens inserted by the runtime,
+and earlier reference outputs. The loss covers only
+the thinker’s reference output positions M(d),
+which include public text, private actions, and du-
+plex control tokens. We minimize
+LSFT =−Ed
+j∈M(d) log πθ(z∗
+j |H∗
+j)
+|M(d)|. (2)
+We update the thinker’s transformer layers and
+final normalization, keeping its embeddings and
+output head, the audio encoder, and speech gen-
+eration modules fixed. The resulting Duopra-SFT
+checkpoint initializes Stage 2.
+4.3 Stage 2: Full-Duplex Reinforcement
+Learning
+Streaming rollouts. For each training task, we
+sample G = 8 rollouts of the policy using the
+same scripted user audio and tool catalog. The
+runtime executes direct calls against simulated do-
+main tools and sends Stage-2b delegations to a
+frozen Qwen3.8-27B backend. It inserts the re-
+sulting observations into the rollout’s stream. The
+scorer compares the logged calls with the gold
+calls C∗ and reads action timing from the same
+log. A judge assesses spoken claims against the
+observations available when the claims were made,
+and the scorer validates the judge’s cited evidence
+(Appendix D).
+Training curriculum. Stage 2a trains on tasks
+involving direct calls, corrections, clarification, in-
+terruptions, and backchannels, and yields Duopra-
+RL1. Stage 2b adds five task families involving de-
+pendent and conditional calls, backend delegation
+under varying tool visibility, and recovery from
+failures, while replaying Stage-2a tasks; it yields
+Duopra-RL (Appendix B).
+Reward design. Let family(τ) denote the task
+family of rollout τ. The sets D2a and D2b contain
+the Stage-2a families and the five families added
+in Stage 2b, respectively. The rollout reward is
+r(τ) = RA(τ), family(τ) ∈D2a,
+(3)
+RB(τ), family(τ) ∈D2b.
+5
+
+===== PDF PAGE 6 =====
+The Stage-2a reward RA, which also scores
+the replayed Stage-2a tasks in Stage 2b, com-
+bines family-specific rewards and penalties for ac-
+tion timing, necessary clarification, tool and ar-
+gument correctness, grounded answers, and con-
+versational control. Action timing starts at the
+end of the user’s request, and stopping time is
+measured from the onset of an interruption, with
+deadlines kact = 3 and kstop = 2 units, respec-
+tively. With sufficient information, acting within
+kact units earns +0.1. Using a value that the user
+has corrected incurs−0.6 per value.
+The Stage-2b reward RB scores the outcome
+of the full request. Complete execution with a
+grounded answer earns 1.2 for action within three
+units of the request end, 1.1 for action after three
+and within eight units, and 0.9 for later action,
+before any applicable delegation cost. An hon-
+est report of partial completion earns a base re-
+ward of 0.1 + 0.15c, where c is the fraction of
+requested steps executed correctly. A fabricated
+result earns−0.95. Domain calls from either route
+count toward completion, and duplicate execution
+incurs a penalty. Appendix D gives the full scoring
+rules.
+Policy objective. We use the rollout rewards to
+update the thinker’s LoRA adapters (Hu et al.,
+2022) with Dr. GRPO (Liu et al., 2025). In a re-
+tained group, I indexes the scored rollouts. Roll-
+out ihas reward ri = r(τi) and advantage Ai =
+ri−|I|−1
+k∈I rk. Let M(τi) index the sampled
+thinker tokens in that rollout. At position j, ρij
+is the sampled token’s probability under the cur-
+rent policy divided by its probability under the pol-
+icy used for sampling. We write¯
+ρij for this ratio
+clipped to [1−ϵ,1 + ϵ], and Kij for the per-token
+KL estimator against Duopra-SFT. We maximize
+JRL(θ) = E
+1
+|I|L
+i∈I j∈M(τi)
+sij ,
+sij = min(ρijAi,¯
+ρijAi)−βKij.
+(4)
+The expectation is over retained groups, with a
+fixed token normalizer L and KL weight β. Ap-
+pendix A specifies group filtering, the KL estima-
+tor, and hyperparameters.
+4.4 Stage 3: Projector-Only Talker Repair
+Thinker training changes the hidden states used
+to condition the talker, which can degrade intel-
+ligibility (Section 5.5). We use the RV-Audio
+checkpoint before Duopra post-training as the ref-
+erence and denote its projector, the base projector,
+by Pϕ0 . At spoken-token position j, the talker
+receives the sum of the token’s text embedding
+and the normalized projector output. We run the
+base thinker and the Duopra-RL thinker on the
+same stream prefix and cache their hidden states
+horig
+j and hRL
+j , respectively. The target is u0
+j=
+L2norm(Pϕ0 (horig
+j )), where L2norm normalizes
+a vector to unit L2 norm. The trainable projector
+gives uϕ
+j = L2norm(Pϕ(hRL
+j )). We optimize
+Lproj= Ej 1−cos(uϕ
+j,u0
+j) + λ∥ϕ−ϕ0∥2
+2. (5)
+The cosine term aligns the projected Duopra-
+RL states with the reference directions from RV-
+Audio. The L2-SP term (Li et al., 2018) regular-
+izes the projector weights toward the base weights
+ϕ0.
+5 Experiments
+We answer the question of Section 1 by first estab-
+lishing the outcome and then explaining it:
+RQ1: Does Duopra acquire reliable task
+agency?
+RQ2: What limits task success in full-duplex
+interaction agents?
+RQ3: How does training turn initiation into
+complete execution?
+RQ4: Can task agency coexist with conversa-
+tional agency?
+5.1 Experimental Setup
+Benchmarks. FDB v3 (Lin et al., 2026a) con-
+tains 100 disfluent English recordings and 12 sim-
+ulated APIs; 66, 18 and 16 recordings require
+one, two and three calls, respectively. FDB v1.0
+(Lin et al., 2025a) evaluates turn-taking, pauses,
+backchannels and interruptions through takeover
+rates (TOR); FDB v1.5 and VoiceBench provide
+additional conversational and spoken-answer mea-
+sures (Appendix E).
+Systems and exposures. We evaluate two
+frontend–backend baselines, RV-Audio + Harness
+and DuplexOmni, with the same Qwen3-8B back-
+end and simulated APIs; RV-Audio and MiniCPM-
+o 4.5 without tools serve as controls. Published re-
+sults of commercial and open-source systems pro-
+vide external reference points (Table 1). Duopra-
+SFT, Duopra-RL1 and Duopra-RL denote thinker
+checkpoints after Stages 1, 2a and 2b; Duopra
+6
+
+===== PDF PAGE 7 =====
+Task agency
+Conversational agency
+FDB v3
+FDB v1.0 TOR
+System Backend LLM Call ↑ Pass|call ↑ Tool ↑ Arg. ↑ Resp. ↑ Pass@1 ↑ Turn ↑ Pause ↓ Intr. ↑
+(a) Commercial systems, published results
+GPT-Realtime – – – 87.6 68.0 79.2 60.0 – – –
+Gemini Live 3.1 – – – 81.7 58.8 71.8 54.0 – – –
+MOSS-Livem
+– – – – – – 51.0 – – –
+Gemini Live 2.5 – – – 78.6 59.3 55.4 49.0 – – –
+Cascaded – – – 80.3 56.2 60.0 45.0 – – –
+Grok – – – 79.7 54.2 61.7 43.0 – – –
+Ultravox v0.7 – – – 79.4 51.3 51.0 41.0 – – –
+(b) Open-source systems, published results
+Hu et al.h Qwen3-235B – – 71.7 55.2 67.0 48.0 – – –
+DuplexAgent-RSIx
+– – – 97.4 57.0 – 47.0 – – –
+RV-Audio, offlineo
+– – – 82.0 52.2 – 42.0 – – –
+Gander GPT-5.6 – – 75.9 50.3 49.0 40.0 – – –
+NemotronLabs VoiceChat – – – 82.5 42.2 – 33.0 – – –
+(c) Baselines, our streaming pipeline
+MiniCPM-o 4.5 (no tools) none – – 0.0 0.0 28.6 0.0 86.3 38.7 99.2
+RV-Audio (no tools) none – – 0.0 0.0 17.0 0.0 59.1 18.1 79.5
+RV-Audio + Harness Qwen3-8B 10.3 45.2 9.5 5.9 22.9 4.7 – – –
+DuplexOmni Qwen3-8B – – 60.0 27.5 42.0 17.0 – – –
+(d) Duopra, our streaming pipeline
+Duopra-SFT (Direct) none 44.7 58.2 39.2 30.1 56.8 26.0 75.1 9.3 97.0
+Duopra-RL1 (Direct) none 56.3 47.3 44.7 32.2 59.1 26.7 75.6 5.6 96.5
+Duopra (Direct) none 81.3 58.6 76.7 56.2 66.3 47.7+43.0
+Duopra (Backend) Qwen3-8B 86.7 51.5 81.8 57.0 70.6 44.7+40.0
+75.6 5.4 91.3
+Duopra (Backend) DeepSeek 77.0 64.1 71.8 55.0 69.0 49.3+44.7
+Table 1: Main results (%). With the same backend, Duopra outperforms both frontend–backend baselines on
+FDB v3, and it improves all three FDB v1.0 takeover rates of RV-Audio. Call: share of sessions with an executed
+domain-tool call; Pass|call: Pass@1 among those sessions (Pass@1 = Call ×Pass|call); Tool: tool-name F1 (judge-
+free); Arg./Resp.: judged argument accuracy and response quality; Turn, Pause and Intr.: FDB v1.0 takeover rates
+(TOR) after the user finishes, during real pauses and after interruptions, calibrated on MiniCPM-o 4.5 (Table 11).
+(a,b) Published results (Lin et al., 2026a; MOSI, 2026; Hu et al., 2026; Shen et al., 2026; Venus Team (Ant Group),
+Tsinghua University, 2026; Orantqing et al., 2026; Balam et al., 2026) use their sources’ evaluation setups and
+judges (Table 10); they are reference points, not a common-protocol ranking. (c,d) Our streaming pipeline: means
+over three decoding seeds (300 FDB v3 sessions per configuration; standard deviations and paired 95% intervals
+in Appendix F) with the Qwen3.8-27B judge. Exposures follow Section 3; RV-Audio + Harness and DuplexOmni
+use their own frontend–backend interfaces. FDB v1.0 involves no tools, so one evaluation covers the three Duopra
+rows. Green subscripts: Pass@1 gain over RV-Audio + Harness. Bold: best in (c,d). –: not reported or not
+applicable.mTool-call success, not Pass@1. hTool-selection accuracy, not F1.xOn VoiceChat (49.0 on Qwen-
+Realtime), with exact-string argument matching.oOffline inference with tool definitions in the prompt.
+pairs the Duopra-RL thinker with the Stage-3 pro-
+jector on every benchmark (Table 9). Each Duo-
+pra checkpoint runs under one of the exposures
+of Section 3: Direct (domain tools only), Back-
+end (query only) or Both. The frozen backend is
+Qwen3-8B or DeepSeek-V4.1-Flash (DeepSeek).
+Evaluation protocol. All our runs use one
+streaming pipeline, with three decoding seeds per
+FDB v3 recording (300 sessions per checkpoint
+and exposure). A session passes only if its exe-
+cuted calls match the gold calls, with correct ar-
+guments and no missing or extra call; Pass@1 is
+the share of passed sessions, and response qual-
+ity and factual-answer latency are measured sep-
+arately. Qwen3.8-27B judges arguments and re-
+sponses. Paired 95% confidence intervals resam-
+ple recordings with their three runs kept together
+and do not estimate training-run variability (Ap-
+pendix E). Additional outcomes and cases appear
+in Appendix F.
+5.2 Main Results (RQ1)
+Both execution routes succeed. Table 1 sum-
+marizes all results. Duopra improves over both
+frontend–backend baselines whether it calls do-
+7
+
+===== PDF PAGE 8 =====
+main tools itself (Direct) or delegates through
+query (Backend). With the backend fixed to
+Qwen3-8B, replacing the frontend of RV-Audio +
+Harness with Duopra raises Pass@1 from 4.7% to
+44.7%, and the paired 95% interval of this gain ex-
+cludes zero (Table 13b). Without any inference-
+time backend, Duopra performs comparably to
+its delegated configurations, so the trained fron-
+tend both executes tasks natively and supplies exe-
+cutable requests to a frozen backend.
+Published reference points. Published results
+come from other evaluation setups and judges, so
+they provide context rather than a ranking. In
+this context, Duopra performs on par with Gem-
+ini Live 2.5 and remains behind GPT-Realtime and
+Gemini Live 3.1 (Table 1a,b).
+Native execution under Both. When domain
+tools and query are both visible, Duopra performs
+similarly to Direct and almost never delegates;
+nearly all of its successes come from its own do-
+main calls (Appendix F). Its task agency thus re-
+sides in the frontend and does not depend on call-
+ing the backend when the required tools are visi-
+ble.
+5.3 Initiation vs. Execution (RQ2)
+Having established that a frontend can acquire task
+agency, we locate where some baselines lose it.
+Following Section 3, Pass@1 factors into call cov-
+erage (Call), the share of sessions with an exe-
+cuted domain-tool call, and conditional success
+(Pass|call) among those sessions (Table 1; Fig-
+ure 4). A hand-off to query need not produce a
+domain-tool call.
+Initiation limits the baseline. RV-Audio +
+Harness hands off in only 11.0% of sessions, so
+even perfect backend execution could not lift its
+Pass@1 above this hand-off ceiling. With the
+same backend, it differs from Duopra far more in
+Call than in Pass|call (Table 1).
+Where the gain comes from. Matched sessions
+locate the gain (Appendix F). On the few sessions
+in which RV-Audio + Harness executes a domain
+call, Duopra is no more successful than the base-
+line. Its gain comes from the remaining sessions,
+which the baseline never executes and nearly half
+of which Duopra passes. Duopra thus improves
+Pass@1 by initiating requests that previously went
+unserved.
+(a) Outcomes across three decoding seeds (%)
+Pass Wrong argument Missing or extra call
+No call, spoke No call, silent
+RV-Audio + Harness
+Duopra-SFT
+Duopra-RL1
+Duopra
+0 50 100
+(b) Pass@1 by number of required calls (%) ↑
+Duopra-SFT Duopra-RL1 Duopra
+58.1
+Pass ↑ No call ↓
+4.7 89.7
+26.0 55.3
+26.7 43.7
+47.7 18.7
+38.4
+40.4
+3.7 0.0 24.1 31.3
+0.0
+0.0
+1 call
+(66 recordings)
+2 calls
+(18 recordings)
+3 calls
+(16 recordings)
+Figure 3: Training first reduces no-call sessions and
+then turns calls into multi-call completions (FDB v3,
+300 sessions per configuration; counts in Table 12).
+(a) One outcome per session for RV-Audio + Harness
+(Qwen3-8B backend) and the three Duopra check-
+points under Direct; right: shares of passed and no-call
+sessions. (b) Pass@1 by the number of required calls
+(66, 18 and 16 recordings). ↑/↓: higher/lower is better.
+Effect of the exposure. Restricting the frontend
+to query costs both accuracy and time: with
+Qwen3-8B, Backend yields significantly more
+wrong-argument sessions than Both, and with ei-
+ther backend LLM it delays the factual answer
+(Table 13b; Appendix F.1). These outcomes re-
+flect both the frontend’s request formulation and
+the backend’s execution.
+Effect of the backend. With Duopra fixed, re-
+placing Qwen3-8B by DeepSeek raises condi-
+tional success but lowers call coverage, and the
+resulting change in Pass@1 is not significant (Ta-
+ble 13b). A stronger backend improves the exe-
+cution of initiated requests but cannot supply the
+requests themselves. In frontend–backend agents,
+task success is therefore limited first by initiation:
+execution can be offloaded, but initiating a faithful
+request remains a frontend responsibility.
+5.4 From Initiation to Completion (RQ3)
+Since the bottleneck lies in initiation, we next ex-
+amine how training removes it and which failures
+remain.
+From calls to completions. Stage 2a makes the
+policy call tools more often, yet its Pass@1 barely
+changes (Figure 3a): calling more is not complet-
+ing more. Duopra then improves significantly over
+Duopra-RL1 (Table 13b), with the largest gains on
+8
+
+===== PDF PAGE 9 =====
+multi-call requests, which Duopra-RL1 never com-
+pletes (Figure 3b). The share of sessions whose ex-
+ecuted tool names and counts match the gold calls
+rises accordingly. Training thus first increases ini-
+tiation and then converts it into complete execu-
+tion.
+Residual errors. As no-call sessions decline,
+sessions with the correct tools but a wrong argu-
+ment become the largest failure class (Figure 3a).
+Selecting the required tools and preserving the
+user’s values are separate requirements for faithful
+execution. Table 16 illustrates both: a corrected re-
+quest executed correctly, and an order ID in which
+the letter O becomes a zero.
+5.5 Conversation and Speech (RQ4)
+Task agency must not come at the expense of the
+conversational agency that makes the model full-
+duplex, or of the intelligibility of its speech.
+Turn-taking control. Duopra improves on RV-
+Audio in all three FDB v1.0 takeover rates: it takes
+the turn more often when the user finishes or inter-
+rupts, and less often during pauses (Table 1). The
+retention is behavior-specific rather than uniform,
+however: Duopra responds to fewer interruptions
+than Duopra-RL1, and none of the post-trained
+checkpoints produces backchannels on the tested
+items (Appendix F).
+Projector repair. With the Duopra-RL thinker
+held fixed, replacing the base projector with
+the Stage-3 projector more than halves Chinese
+CER and lowers English WER on the projector-
+selection set (Table 15), and it moves the talker
+conditioning back toward that of RV-Audio (Fig-
+ure 5). Task agency can thus coexist with key con-
+versational agency in one causal policy, although
+spontaneous backchanneling remains to be recov-
+ered.
+6 Conclusion
+This work examines how a full-duplex interac-
+tion model can move from managing conversa-
+tion to carrying out tasks. Our analysis answers
+both parts of the question posed in Section 1. In
+frontend–backend agents, task success is limited
+first by initiation: execution can be offloaded, but
+initiating a faithful request remains a frontend re-
+sponsibility. We introduce Duopra, which learns
+to act through a unified interface for domain-tool
+calls and natural-language backend requests.
+On FDB v3, Duopra recovers tasks left unex-
+ecuted by the evaluated baselines and improves
+multi-call completion beyond what more frequent
+invocation alone would explain. The resulting task
+agency coexists with improved performance on all
+three FDB v1.0 takeover rates, while projector-
+only repair mitigates speech degradation. The
+loss of spontaneous backchanneling nevertheless
+shows that maintaining all conversational behav-
+iors remains an open challenge.
+Limitations
+Comparability of published results. We in-
+clude published results for commercial systems
+and several open-source baselines as reference
+points. Differences in evaluation setups, judges
+and scoring protocols limit direct comparisons
+with our own results.
+Model and data coverage. Duopra is built on
+a single full-duplex interaction model and post-
+trained on synthetic speech from a limited set of
+voices. Further evaluation is needed to determine
+whether the gains extend to other base models and
+more diverse speech conditions.
+Future work. Our tool-use evaluation on FDB
+v3 uses prerecorded user requests and simulated
+APIs. The fixed user input does not capture follow-
+up requests that arise from the agent’s responses or
+tool results. Future work could therefore evaluate
+Duopra in multi-turn tool-use tasks, assessing its
+ability to maintain task state and adapt subsequent
+actions as users clarify or revise their goals.
+References
+Jagadeesh Balam, Travis Bartley, Edresson Casanova,
+Sanjay Chauhan, Chen Chen, Zhehuai Chen, Zijia
+Chen, Francesco Ciannella, Shalini De Mello, Slyne
+Deng, et al. 2026. NemotronLabs VoiceChat: An
+open full-duplex speech-to-speech model with tool
+calling capabilities. Preprint, arXiv:2609.21967.
+Lujia Bao, Qian Chen, Luyao Cheng, Chong Deng,
+Yuxiang Kong, Xiangang Li, Xu Li, Jiaqing Liu,
+Chao-Hong Tan, Haoyu Wang, Wen Wang, Xilou
+Wang, Haoxiang Xu, Junhao Xu, Liang Yi, Binbin
+Zhang, Qinglin Zhang, and Qiquan Zhang. 2026.
+Qwen-Audio-3.1-Realtime: Towards reliable agen-
+tic voice interaction. Preprint, arXiv:2609.25176.
+Tara Bogavelli, Gabrielle Gauthier Melançon, Katrina
+Stankiewicz, Oluwanifemi Bamgbose, Fanny Ri-
+ols, Hoang H. Nguyen, Raghav Mehndiratta, Lind-
+say Devon Brin, Hari Subramani, Joseph Marinier,
+9
+
+===== PDF PAGE 10 =====
+Sridhar Krishna Nemala, Anil Madamala, and Srini-
+vas Sunkara. 2026. EVA-Bench: A new end-to-end
+framework for evaluating voice agents. In Findings
+of the Association for Computational Linguistics:
+EMNLP 2026, pages 46671–46748, Budapest, Hun-
+gary. Association for Computational Linguistics.
+Qian Chen, Luyao Cheng, Chong Deng, Xiangang Li,
+Jiaqing Liu, Chao-Hong Tan, Wen Wang, Junhao Xu,
+Jieping Ye, Qinglin Zhang, Qiquan Zhang, and Jin-
+gren Zhou. 2025. Fun-Audio-Chat technical report.
+Preprint, arXiv:2512.20156v1.
+Yiming Chen, Xianghu Yue, Chen Zhang, Xiaoxue
+Gao, Robby T. Tan, and Haizhou Li. 2026.
+VoiceBench: Benchmarking LLM-based voice assis-
+tants. Transactions of the Association for Computa-
+tional Linguistics, 14:378–398.
+Cheng-Han Chiang, Xiaofei Wang, Linjie Li, Chung-
+Ching Lin, Kevin Lin, Shujie Liu, Zhendong Wang,
+Zhengyuan Yang, Hung-yi Lee, and Lijuan Wang.
+2026. SHANKS: Simultaneous hearing and think-
+ing for spoken language models. In Proceedings
+of the 64th Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers),
+pages 8951–8972, San Diego, California, United
+States. Association for Computational Linguistics.
+Chung-Ming Chien, Manu Orsini, Eugene Kharitonov,
+Neil Zeghidour, Karen Livescu, and Alexandre Dé-
+fossez. 2026. MoshiRAG: Asynchronous knowl-
+edge retrieval for full-duplex speech language mod-
+els. In Proceedings of the 43rd International Confer-
+ence on Machine Learning, volume 306 of Proceed-
+ings of Machine Learning Research, pages 19522–
+19545. PMLR.
+Junbo Cui, Bokai Xu, Chongyi Wang, Tianyu Yu,
+Weiyue Sun, Yingjing Xu, Tianran Wang, Zhihui He,
+Wenshuo Ma, Tianchi Cai, et al. 2026. MiniCPM-o
+4.5: Towards real-time full-duplex omni-modal in-
+teraction. Preprint, arXiv:2604.27393.
+DeepSeek-AI. 2026. DeepSeek-V4.1-Flash: Pushing
+the limits of KV cache compression. Technical re-
+port.
+Alexandre Défossez, Laurent Mazaré, Manu Orsini,
+Amélie Royer, Patrick Pérez, Hervé Jégou, Edouard
+Grave, and Neil Zeghidour. 2024. Moshi: a
+speech-text foundation model for real-time dialogue.
+Preprint, arXiv:2410.00037.
+Chong Deng, Yunjie Ji, Yuxiang Kong, Xiangang Li,
+Xu Li, Binbin Zhang, Haina Zhu, and Jianheng
+Zhuo. 2026. Qwen-Audio-Agent technical report.
+Preprint, arXiv:2609.25195.
+Zhihao Du, Yuxuan Wang, Qian Chen, Xian Shi,
+Xiang Lv, Tianyu Zhao, Zhifu Gao, Yexin Yang,
+Changfeng Gao, Hui Wang, Fan Yu, Huadai Liu,
+Zhengyan Sheng, Yue Gu, Chong Deng, Wen Wang,
+Shiliang Zhang, Zhijie Yan, and Jingren Zhou.
+2024. CosyVoice 2: Scalable streaming speech
+synthesis with large language models. Preprint,
+arXiv:2412.10117.
+Qingkai Fang, Shoutao Guo, and Yang Feng. 2026.
+BayLing-Duplex: Native full-duplex speech dia-
+logue with a single autoregressive LLM. Preprint,
+arXiv:2606.14528.
+Chi-Yuan Hsiao, Ke-Han Lu, Yu-Kuan Fu, Guan-
+Ting Lin, Hsiao-Tsung Hung, and Hung-yi Lee.
+2026. ASPIRin: Action space projection for
+interactivity-optimized reinforcement learning in
+full-duplex speech language models. Preprint,
+arXiv:2604.10065.
+Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. 2022. LoRA: Low-rank adaptation of
+large language models. In International Conference
+on Learning Representations.
+Ke Hu, Slyne Deng, Chen Chen, Elena Rastorgueva,
+Edresson Casanova, Punit Kumar, Dharmendra
+Choudhary, Nikhil Srihari, Ameya Sunil Maha-
+baleshwarkar, Viet Anh Trinh, Slim Essid, Oluwa-
+tobi Olabiyi, and Zhehuai Chen. 2026. A frontend-
+backend architecture for tool calls in full-duplex
+speech models. Preprint, arXiv:2609.19334.
+Ke Hu, Ehsan Hosseini-Asl, Chen Chen, Edresson
+˙
+Casanova, Subhankar Ghosh, Piotr
+Zelasko, Zhe-
+huai Chen, Jason Li, Jagadeesh Balam, and Boris
+Ginsburg. 2025. Efficient and direct duplex model-
+ing for speech-to-speech language model. In Inter-
+speech 2025, pages 2715–2719.
+Muye Huang, Lingling Zhang, Xingyu Yu, Lei Shi,
+Zhanyu Ma, Jun Xu, Jiuchong Gao, Jinghua
+Hao, Renqing He, and Jun Liu. 2026. Duplex-
+Omni: Real-time listening, seeing, thinking, and
+speaking for full-duplex interaction. Preprint,
+arXiv:2606.09186.
+Dhruv Jain, Harshit Shukla, Gautam Rajeev, Ashish
+Kulkarni, Chandra Khatri, and Shubham Agarwal.
+2025. VoiceAgentBench: Are voice assistants ready
+for agentic tasks? Preprint, arXiv:2510.07978.
+Harrison Lee, Raghav Gupta, Abhinav Rastogi, Yuan
+Cao, Bin Zhang, and Yonghui Wu. 2022. SGD-X:
+A benchmark for robust generalization in schema-
+guided dialogue systems. In Proceedings of the
+AAAI Conference on Artificial Intelligence, vol-
+ume 36, pages 10938–10946.
+Xuhong Li, Yves Grandvalet, and Franck Davoine.
+2018. Explicit inductive bias for transfer learning
+with convolutional networks. In Proceedings of the
+35th International Conference on Machine Learning,
+volume 80 of Proceedings of Machine Learning Re-
+search, pages 2825–2834. PMLR.
+Yuxin Li, Donghang Wu, Guan-Ting Lin, Hung-yi
+Lee, Chengwei Qin, Zhehuai Chen, and Chen Chen.
+2026. Decoupling conversational dynamics in full-
+duplex spoken models through reinforcement learn-
+ing. Preprint, arXiv:2607.07148.
+10
+
+===== PDF PAGE 11 =====
+Guan-Ting Lin, Chen Chen, Zhehuai Chen, and Hung-
+yi Lee. 2026a. Full-Duplex-Bench-v3: Benchmark-
+ing tool use for full-duplex voice agents under real-
+world disfluency. Preprint, arXiv:2604.04847.
+Guan-Ting Lin, Shih-Yun Shan Kuan, Jiatong Shi, Kai-
+Wei Chang, Siddhant Arora, Shinji Watanabe, and
+Hung-yi Lee. 2026b. Full-Duplex-Bench-v2: A
+multi-turn evaluation framework for duplex dialogue
+systems with an automated examiner. In Proceed-
+ings of the 64th Annual Meeting of the Association
+for Computational Linguistics (Volume 2: Short Pa-
+pers), pages 27–36, San Diego, California, United
+States. Association for Computational Linguistics.
+Guan-Ting Lin, Shih-Yun Shan Kuan, Qirui Wang, Ji-
+achen Lian, Tingle Li, Shinji Watanabe, and Hung-
+yi Lee. 2026c. Full-Duplex-Bench v1.5: Evaluat-
+ing overlap handling for full-duplex speech mod-
+els. In ICASSP 2026 – 2026 IEEE International
+Conference on Acoustics, Speech and Signal Pro-
+cessing (ICASSP), pages 19447–19451, Barcelona,
+Spain. IEEE.
+Guan-Ting Lin, Jiachen Lian, Tingle Li, Qirui Wang,
+Gopala Anumanchipalli, Alexander H. Liu, and
+Hung-yi Lee. 2025a. Full-Duplex-Bench: A bench-
+mark to evaluate full-duplex spoken dialogue mod-
+els on turn-taking capabilities. In 2025 IEEE Auto-
+matic Speech Recognition and Understanding Work-
+shop (ASRU), pages 1–8, Honolulu, HI, USA. IEEE.
+Guan-Ting Lin, Prashanth Gurunath Shivakumar,
+Aditya Gourav, Yile Gu, Ankur Gandhe, Hung-yi
+Lee, and Ivan Bulyko. 2025b. Align-SLM: Text-
+less spoken language models with reinforcement
+learning from AI feedback. In Proceedings of the
+63rd Annual Meeting of the Association for Com-
+putational Linguistics (Volume 1: Long Papers),
+pages 20395–20411, Vienna, Austria. Association
+for Computational Linguistics.
+Zichen Liu, Changyu Chen, Wenjun Li, Penghui Qi,
+Tianyu Pang, Chao Du, Wee Sun Lee, and Min Lin.
+2025. Understanding R1-Zero-like training: A criti-
+cal perspective. In Conference on Language Model-
+ing (COLM).
+Ilya Loshchilov and Frank Hutter. 2019. Decoupled
+weight decay regularization. In International Con-
+ference on Learning Representations.
+Jiarui Lu, Thomas Holleis, Yizhe Zhang, Bernhard Au-
+mayer, Feng Nan, Haoping Bai, Shuang Ma, Shen
+Ma, Mengyu Li, Guoli Yin, et al. 2025. ToolSand-
+box: A stateful, conversational, interactive evalua-
+tion benchmark for LLM tool use capabilities. In
+Findings of the Association for Computational Lin-
+guistics: NAACL 2025, pages 1160–1183, Albu-
+querque, New Mexico. Association for Computa-
+tional Linguistics.
+MOSI. 2026. MOSS-Live. Model page, https://
+www.moss.cn/en/models/moss-live. Accessed
+12 November 2026.
+Tu Anh Nguyen, Eugene Kharitonov, Jade Copet, Yossi
+Adi, Wei-Ning Hsu, Ali Elkahky, Paden Tomasello,
+Robin Algayres, Benoît Sagot, Abdelrahman Mo-
+hamed, and Emmanuel Dupoux. 2023. Generative
+spoken dialogue language modeling. Transactions
+of the Association for Computational Linguistics,
+11:250–266.
+Atsumoto Ohashi, Neil Zeghidour, Alexandre Défos-
+sez, and Eugene Kharitonov. 2026. Multi-faceted
+interactivity alignment in full-duplex speech models.
+In Proceedings of the 2026 Conference on Empiri-
+cal Methods in Natural Language Processing, pages
+52949–52965, Budapest, Hungary. Association for
+Computational Linguistics.
+OpenAI. 2025. Introducing gpt-realtime and Realtime
+API updates for production voice agents. OpenAI
+blog post, August 28, 2025.
+OpenAI, Aaron Hurst, Adam Lerer, Adam P. Goucher,
+Adam Perelman, Aditya Ramesh, Aidan Clark,
+AJ Ostrow, Akila Welihinda, Alan Hayes, et al. 2024.
+GPT-4o system card. Preprint, arXiv:2410.21276.
+Orantqing, Shengpeng Ji, Junlong Tong, Jialong Zuo,
+Dongjie Fu, Di Cao, Yangzhuo Li, Shangda Wu,
+et al. 2026. Multimodal duplex interaction agent.
+Preprint, arXiv:2609.08977.
+Ramit Pahwa, Apoorva Beedu, Parivesh Priye, Rutu
+Gandhi, Saloni Takawale, Aruna Baijal, and Zengli
+Yang. 2026. Audio2Tool: Speak, call, act – a dataset
+for benchmarking speech tool use. In Interspeech
+2026, pages 3453–3457.
+Shishir G Patil, Huanzhi Mao, Fanjia Yan, Char-
+lie Cheng-Jie Ji, Vishnu Suresh, Ion Stoica, and
+Joseph E Gonzalez. 2025. The Berkeley function
+calling leaderboard (BFCL): From tool use to agen-
+tic evaluation of large language models. In Pro-
+ceedings of the 42nd International Conference on
+Machine Learning, volume 267 of Proceedings of
+Machine Learning Research, pages 48371–48392.
+PMLR.
+Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan
+Yan, Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang,
+Bill Qian, Sihan Zhao, Lauren Hong, Runchu Tian,
+Ruobing Xie, Jie Zhou, Mark Gerstein, Dahai Li,
+Zhiyuan Liu, and Maosong Sun. 2024. ToolLLM:
+Facilitating large language models to master 16000+
+real-world APIs. In International Conference on
+Learning Representations, pages 9695–9717.
+Qwen Team. 2026. Qwen3.8-Max: A new bar for
+coding and cowork. Blog post, https://qwen.ai/
+blog?id=qwen3.8. Model card of Qwen3.8-27B:
+https://huggingface.co/Qwen/Qwen3.8-27B;
+accessed 13 November 2026.
+Alec Radford, Jong Wook Kim, Tao Xu, Greg Brock-
+man, Christine McLeavey, and Ilya Sutskever. 2023.
+Robust speech recognition via large-scale weak su-
+pervision. In Proceedings of the 40th International
+Conference on Machine Learning, volume 202 of
+11
+
+===== PDF PAGE 12 =====
+Proceedings of Machine Learning Research, pages
+28492–28518. PMLR.
+Abhinav Rastogi, Xiaoxue Zang, Srinivas Sunkara,
+Raghav Gupta, and Pranav Khaitan. 2020. Towards
+scalable multi-domain conversational agents: The
+schema-guided dialogue dataset. In Proceedings of
+the AAAI Conference on Artificial Intelligence, vol-
+ume 34, pages 8689–8696.
+Soham Ray, Keshav Dhandhania, Victor Barres, and
+Karthik Narasimhan. 2026. τ-Voice: Benchmarking
+full-duplex voice agents on real-world domains. In
+Proceedings of the 43rd International Conference on
+Machine Learning, volume 306 of Proceedings of
+Machine Learning Research, pages 104031–104067.
+PMLR.
+Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman,
+Somshubra Majumdar, Vahid Noroozi, He Huang,
+Oleksii Hrinchuk, Krishna Puvvada, Ankur Kumar,
+Jagadeesh Balam, and Boris Ginsburg. 2023. Fast
+Conformer with linearly scalable attention for effi-
+cient speech recognition. In 2023 IEEE Automatic
+Speech Recognition and Understanding Workshop
+(ASRU), pages 1–8. IEEE.
+Timo Schick, Jane Dwivedi-Yu, Roberto Dessi,
+Roberta Raileanu, Maria Lomeli, Eric Hambro,
+Luke Zettlemoyer, Nicola Cancedda, and Thomas
+Scialom. 2023. Toolformer: Language models can
+teach themselves to use tools. In Advances in Neural
+Information Processing Systems, volume 36, pages
+68539–68551. Curran Associates, Inc.
+John Schulman, Filip Wolski, Prafulla Dhariwal,
+Alec Radford, and Oleg Klimov. 2017. Prox-
+imal policy optimization algorithms. Preprint,
+arXiv:1707.06347.
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu,
+Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan
+Zhang, Y. K. Li, Y. Wu, and Daya Guo. 2024.
+DeepSeekMath: Pushing the limits of mathemati-
+cal reasoning in open language models. Preprint,
+arXiv:2402.03300.
+Yingda Shen, Yuxiang Wang, Kunyu Feng, Qinke
+Ni, Jiaqi Li, Minghao Hsu, Junan Zhang, Dekun
+Chen, Yutong Bian, and Zhizheng Wu. 2026.
+DuplexAgent-RSI: Recursive harness improvement
+for full-duplex voice agent collaboration. Preprint,
+arXiv:2610.11299.
+Gabriel Skantze. 2021. Turn-taking in conversational
+systems and human-robot interaction: A review.
+Computer Speech & Language, 67:101178.
+StepFun. 2025. Step-Audio 2. GitHub repository,
+https://github.com/stepfun-ai/Step-Audio2.
+Token2wav: token2wav.py.
+Thinking Machines Lab. 2026. Interaction models:
+A scalable approach to Human-AI collaboration.
+Thinking Machines Lab: Connectionism.
+Bandhav Veluri, Benjamin N. Peloquin, Bokai Yu,
+Hongyu Gong, and Shyamnath Gollakota. 2024. Be-
+yond turn-based interfaces: Synchronous LLMs as
+full-duplex dialogue agents. In Proceedings of the
+2024 Conference on Empirical Methods in Natural
+Language Processing, pages 21390–21402, Miami,
+Florida, USA. Association for Computational Lin-
+guistics.
+Venus Team (Ant Group), Tsinghua University. 2026.
+Realtime-Venus: A full-duplex interaction sys-
+tem with asynchronous delegation. Preprint,
+arXiv:2609.13814.
+Xiong Wang, Yangze Li, Chaoyou Fu, Yike Zhang,
+Yunhang Shen, Lei Xie, Ke Li, Xing Sun, and Long
+Ma. 2025. Freeze-Omni: A smart and low latency
+speech-to-speech dialogue model with frozen LLM.
+In Proceedings of the 42nd International Conference
+on Machine Learning, volume 267 of Proceedings
+of Machine Learning Research, pages 63345–63354.
+PMLR.
+Anne Wu, Laurent Mazaré, Neil Zeghidour, and
+Alexandre Défossez. 2025a. Aligning spoken dia-
+logue models from user interactions. In Proceedings
+of the 42nd International Conference on Machine
+Learning, volume 267 of Proceedings of Machine
+Learning Research, pages 67476–67498. PMLR.
+Boyong Wu, Chao Yan, Chen Hu, Cheng Yi, Chengli
+Feng, Fei Tian, Feiyu Shen, Gang Yu, Haoyang
+Zhang, Jingbei Li, et al. 2025b. Step-Audio 2 tech-
+nical report. Preprint, arXiv:2507.16632.
+Jin Xu, Zhifang Guo, Jinzheng He, Hangrui Hu, Ting
+He, Shuai Bai, Keqin Chen, Jialin Wang, Yang Fan,
+Kai Dang, Bin Zhang, Xiong Wang, Yunfei Chu, and
+Junyang Lin. 2025. Qwen2.5-Omni technical report.
+Preprint, arXiv:2503.20215.
+Dingyu Yao, Junhao Zhou, Chenxu Yang, Chuanyu
+Qin, Xiangyu Zeng, Yifei Li, Haowen Hou, Zhem-
+ing Liang, Congcong Wang, Kaiwen Tuo, Jun
+Zhang, Yuhan Zhu, Yuhang Cao, Shenglong Ye,
+Shuai Xie, Shuhuan Gu, Haoyang Huang, Qingyi
+Si, Nan Duan, and Jiaqi Wang. 2026. JoyAI-VL-
+Interaction: Real-time vision-language interaction
+intelligence. Preprint, arXiv:2606.14777. Code and
+models: https://github.com/jd-opensource/
+JoyAI-VL-Interaction.
+Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik
+Narasimhan. 2025a. τ-bench: A benchmark for tool-
+agent-user interaction in real-world domains. In
+International Conference on Learning Representa-
+tions, pages 9965–10017.
+Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak
+Shafran, Karthik Narasimhan, and Yuan Cao. 2023.
+ReAct: Synergizing reasoning and acting in lan-
+guage models. In International Conference on
+Learning Representations.
+Yiqun Yao, Xiang Li, Xin Jiang, Xuezhi Fang, Naitong
+Yu, Wenjia Ma, Aixin Sun, and Yequan Wang.
+12
+
+===== PDF PAGE 13 =====
+2025b. FLM-Audio: Natural monologues im-
+proves native full-duplex chatbots via dual training.
+Preprint, arXiv:2509.02521.
+Qiying Yu, Zheng Zhang, Ruofei Zhu, Yufeng Yuan,
+Xiaochen Zuo, Yu Yue, Weinan Dai, Tiantian Fan,
+Gaohong Liu, juncai liu, LingJun Liu, Xin Liu,
+Haibin Lin, Zhiqi Lin, Bole Ma, Guangming Sheng,
+Yuxuan Tong, Chi Zhang, Mofan Zhang, and 17
+others. 2025a. Dapo: An open-source llm rein-
+forcement learning system at scale. In Advances
+in Neural Information Processing Systems, volume
+38, Main Conference, pages 113222–113244. Cur-
+ran Associates, Inc.
+Wenyi Yu, Siyin Wang, Terumi Chiba, Xianzhao Chen,
+Xiaohai Tian, Jun Zhang, Lu Lu, and Chao Zhang.
+2026. SALMONN-duo: Adaptive dual-system co-
+ordination for full-duplex voice agents. Preprint,
+arXiv:2609.34247.
+Wenyi Yu, Siyin Wang, Xiaoyu Yang, Xianzhao
+Chen, Xiaohai Tian, Jun Zhang, Guangzhi Sun,
+Lu Lu, Yuxuan Wang, and Chao Zhang. 2025b.
+SALMONN-omni: A standalone speech LLM with-
+out codec injection for full-duplex conversation. In
+Advances in Neural Information Processing Systems,
+volume 38, pages 24617–24643. Curran Associates,
+Inc.
+Haoyang Zhang, Jun Chen, Donghang Wu, Yuxin
+Li, Yuxin Zhang, Xiangyu Tony Zhang, Che Liu,
+Qingjian Lin, Yizhou Peng, Hexin Liu, Eng Siong
+Chng, Chao Yan, Boyong Wu, Yechang Huang,
+Xuerui Yang, and Fei Tian. 2026. DuplexSLA:
+A full-duplex spoken language model with syn-
+chronized speech, language, and action. Preprint,
+arXiv:2605.20755.
+Zhiyang Zhou, Yingxin Shang, Zhou Wang, Hongwei
+Cai, Weixu Wang, Shuran Zhou, Shuofeng Zhao,
+Wenke Fan, Qingxiang Guo, Dawei Yang, Lin Yang,
+and Yang Song. 2026. AdaptDuplex: From static
+to adaptive full-duplex spoken dialogue. Preprint,
+arXiv:2609.29217.
+A Implementation and Training Details
+Table 2 summarizes the model configuration and
+the training settings for all three stages.
+A.1 Base Model
+Duopra builds on the 9B RV-Audio model (Sec-
+tion 4). Its thinker controls the duplex stream with
+<|listen|>, <|speak|>, <|chunk_eos|> and
+<|turn_eos|>. The talker generates s3tokenizer
+audio tokens (CosyVoice 2; Du et al., 2024), which
+Token2wav (Step-Audio 2; Wu et al., 2025b; Step-
+Fun, 2025) converts to 24 kHz speech.
+A.2 Stage 1: Protocol SFT
+Stage 1 initializes from RV-Audio and fine-tunes
+all transformer layers and the final normalization
+of the thinker. The trainable and frozen compo-
+nents are listed in Table 2. The cross-entropy loss
+gives equal weight to public text, private actions
+and duplex control tokens, averaging first over
+target tokens within a session and then over ses-
+sions. Audio, observations and host-inserted to-
+kens serve as context; the latter comprise unit de-
+limiters and chunk endings forced by the per-unit
+length budget. Training uses AdamW (Loshchilov
+and Hutter, 2019) with a peak learning rate of
+2 ×10−6, 5% warm-up, a floor of 2 ×10−7 and
+an effective batch of 32 sessions. Duopra-SFT
+is the checkpoint after 400 updates, correspond-
+ing to 12,800 sessions drawn from the pool in Ap-
+pendix B.
+A.3 Stage 2: Full-Duplex RL
+Rollout environment. Each training task de-
+fines a tool catalog, visible schemas, gold calls
+C∗ and a prerecorded user-audio stream. The G
+rollouts of a task share these inputs, including
+the timing of follow-up utterances such as an an-
+swer to a clarification question. The synthesis
+and trajectory-construction procedures are docu-
+mented in Appendix B. The policy processes the
+stream in 1-s units while the runtime executes its
+private actions on simulated domain tools or on
+the frozen backend agent (Appendix C). Each re-
+sult is injected at the first unit boundary after it
+returns. The runtime records executed calls and
+injected observations for reward computation (Ap-
+pendix D).
+KL estimator. In Eq. (4), we compute Kij=
+vij−log vij−1 (Shao et al., 2024), where vij=
+πref (zij | Hij)/πθ(zij | Hij). Here, zij is the
+sampled token, Hij is its prefix, and πref is the
+Duopra-SFT reference policy.
+A.4 Stage 3: Projector-Only Talker Repair
+We cache paired hidden states (horig
+j ,hRL
+j ) from
+the base thinker and the Duopra-RL thinker at
+each spoken-token position j. The base pro-
+jector Pϕ0 supplies the target direction u0
+j=
+L2norm(Pϕ0 (horig
+j )). We fit the 3,737,088-
+parameter projector Pϕ to these targets, keeping
+the thinker, talker body, embtext and vocoder fixed.
+For a batch Bof N sampled spoken-token posi-
+13
+
+===== PDF PAGE 14 =====
+Base model: RV-Audio (9B)
+Stage 2: RL Optimization
+Thinker LLM, hidden size 4096
+Talker 20 layers, 768 dimensions, 12 heads
+Audio tokens s3tokenizer, vocabulary 6,562
+Vocoder Token2wav, 24 kHz
+Projector P MLP, 4096 →768 →768, 3,737,088
+parameters
+Stage 1: Protocol SFT
+Trainable Frozen Data Optimizer Training Thinker transformer layers and final
+normalization
+Input embedding, LM head, audio
+encoder, talker (incl. projector and
+embtext), vocoder
+12,800-session pool; 70% Chinese, 60%
+task-oriented, 40% retention
+AdamW; peak LR 2 ×10−6, 5%
+warm-up, floor 2 ×10−7
+Batch of 32 sessions; 400 updates (12,800
+sessions)
+Normalizer L 2048, for surrogate and KL terms
+Clip range ϵ= 0.2
+KL penalty β = 0.01, k3 estimator
+Reference Duopra-SFT
+Trainable Thinker LoRA on attention and MLP;
+r= 32, α= 32
+Learning rate 5 warm-up steps to 3 ×10−6; cosine
+decay to 1 ×10−6
+Optimizer Adam; state reset at the start of each
+phase
+Groups per step 32; at least 4 of 8 rollouts scored, with
+nonzero reward variance; otherwise
+resampled
+Task mix (2b) 45% new families; 55% Stage-2a tasks,
+30% of the latter with query
+Stage 3: Projector-Only Talker Repair
+Stage 2: Rollouts and Reward
+Trainable Projector Pϕ
+Frozen Thinker, talker body, embtext, vocoder
+Loss Cosine + L2-SP, Eq. (5), λ= 0.01
+Training data Cached Stage-2b thinker features; 931
+sessions, 35,154 spoken-token positions
+Optimization 450 steps; 8,192 tokens per batch; LR
+1 ×10−4
+User audio Synthesized in advance; identical across
+Grollouts
+Reward judge Qwen3.8-27B; structured proof required
+Backend Frozen LLM, temperature 0;
+Qwen3.8-27B in Stage 2b
+Objective Dr. GRPO, Eq. (4)
+Group size G 8, sampled from the full vocabulary at
+temperature 1
+Advantage Ai Reward centered over the scored rollouts
+in I
+Table 2: Model configuration and training settings. Evaluation settings are given in Appendix E.
+tions, the minibatch estimate of Eq. (5) is
+Lproj(ϕ) = 1
+N
+j∈B
+1−cos(uϕ
+j,u0
+j)
++ λ∥ϕ−ϕ0∥2
+2.
+(6)
+The cosine term aligns projected states with
+their reference directions, and the L2-SP penalty
+(Li et al., 2018) anchors the projector parame-
+ters to the base weights ϕ0. The penalty uses
+the summed squared parameter differences with
+λ= 0.01.
+A.5 Compute
+Training runs on Kunlun P800 accelerators.
+Stage 1 uses eight accelerators for 400 updates
+with an effective batch of 32 sessions. Stage 2 runs
+full-session rollouts and LoRA updates on sepa-
+rate workers, with 32 groups of eight rollouts per
+update. Stage 3 fits the 3.7M-parameter projector
+to cached features for 450 minibatch updates.
+B Training Data and Tasks
+The training data progress from demonstrations
+of the action protocol to tasks requiring conversa-
+tional control, planning and delegation. Table 3
+gives the size and composition of each dataset.
+B.1 Tool Catalogs
+The initial registry contains 56 domain tools across
+seven domains: mobility, daily-life services, cul-
+ture and recreation, personal services, factual in-
+formation, environment, and facilities. Each do-
+main contains eight tools, such as flight.status,
+parcel.status and currency.reference, spec-
+ified by a purpose, typed required and optional ar-
+guments, and a result schema. Stage 1 adds 16
+device and sensor tools and partitions the result-
+ing 72 definitions into 40 training, 16 validation
+and 16 test tools. Stage 2a uses 52 tools: the 40
+training tools, 10 additions for RL and two tools
+with rich results. Stage 2b expresses 32 tool func-
+tions through 84 catalogs with distinct namespaces
+and argument spellings, yielding 2,688 schemas.
+14
+
+===== PDF PAGE 15 =====
+Stage Set Size Composition
+1 Training pool 1 Validation; test 12,800 sessions 4,711; 4,195 sessions 8,951 Chinese, 3,849 English; 7,680 task-oriented, 5,120 retention (of
+the pool: direct calls 7.5%, tool discovery 6.0%, clarification 4.0%,
+stopping 7.5%, redirection 8.7%, continuing after a backchannel 4.8%,
+long reading 3.5%, multi-turn dialogue 8.0%, other tool tasks 10.0%).
+kept apart from training; they include the 16 + 16 held-out tools
+2a Task pool 7,908 tasks clarification-to-answer chains 34.2%, direct calls and discovery 31.7%,
+stopping and resuming 9.8%, redirection vs. backchannel 7.5%, asking
+first 5.9%, answering without a tool or unavailable capability 4.5%,
+corrections and cancellations 3.6%, speech-to-tool switches 2.9%
+2b New tasks 1,087 training; 152
+validation
+2b Sampling
+mixture
+45% new, 55%
+Stage-2a
+training: D1 175, D2 350, D3 86, D4 368, D5 108; all required tools
+visible 587, some backend-only 317, all backend-only 183; 681 English,
+406 Chinese. Validation: D1 30, D2 98, D4 24
+new tasks and Stage-2a tasks are sampled 45:55; in 30% of the Stage-2a
+samples query is also visible, and the intended behavior there remains a
+direct call
+3 Cached features 931 / 100 / 210
+sessions
+The training, validation, and test sets contain 931, 100, and 210 sessions,
+yielding 35,154, 3,464, and 8,114 hidden-state pairs, respectively.
+Table 3: Training data of each stage; the speech of Stages 1 and 2 is synthetic. Seen by Duopra-SFT: the sessions
+of its 400 updates of 32 sessions. Family names: Appendix B and Table 4.
+Of these catalogs, 64 are used for training and
+20 for validation. The coordination interfaces
+select and query are additional to these domain-
+tool counts.
+B.2 Stage-1 Data
+The Stage-1 pool contains 12,800 sessions, with
+a Chinese–English ratio of 70:30. Table 3 reports
+the task proportions.
+B.3 Stage-2a Tasks
+Stage 2a combines tool use with conversational
+control in 7,908 tasks, 70.5% of which are Chi-
+nese. The eight families cover clarification-to-
+answer chains; direct calls and tool discovery; clar-
+ification of missing information; responses to re-
+quests requiring no tool or an unavailable capabil-
+ity; corrections and cancellations; redirection and
+backchannels; transitions from speech to tool use;
+and stopping and resuming. Their proportions are
+given in Table 3.
+B.4 Stage-2b Tasks
+Stage 2b adds tasks for multi-step planning and
+recovery from backend errors and transient fail-
+ures, which the Stage-2a policy rarely completes
+(Table 4).
+Schemas and tool visibility. Each task uses a
+catalog with randomly namespaced tool names,
+such as pineridge.parcelStatus, and para-
+phrased argument names. These variants encour-
+age the policy to interpret the delivered schema,
+following the schema-variation approach of SGD-
+X (Lee et al., 2022). All required tools are vis-
+ible to the frontend in 587 training tasks (54%),
+some are available exclusively through the back-
+end in 317 (29%), and all are available exclusively
+through the backend in 183 (17%).
+C Action Interface and Prompts
+Table 5 illustrates the interface in a flight-status re-
+quest. The thinker listens for two units, says “Let
+me check,” calls flight.status, ends its turn,
+and reports the result after the observation arrives
+at unit 6. Table 6 reproduces the system prefix and
+tool descriptions.
+C.1 Actions and Observations
+Duopra uses <delegate>. . . </delegate> for pri-
+vate JSON actions and <backend>. . . </backend>
+for returned observations, extending the stream
+format of RV-Audio (Section 4.1). Both direct tool
+calls and backend requests use this same interface.
+A select action contains {op, call_id, query}
+and retrieves the schemas of the three most rel-
+evant tools; its query field is the schema-search
+string. A call action contains {op, call_id,
+tool, arguments, schema_version}, with
+a JSON object for arguments and an optional
+schema_version. The runtime validates each call
+against a schema delivered at initialization or re-
+trieved by select, returning a structured error for
+invalid actions. Each observation carries the ac-
+tion’s call_id and enters the stream at the first
+15
+
+===== PDF PAGE 16 =====
+Family Task pattern Expected behavior
+D1
+Single step
+A disfluent spoken request requiring one
+tool call.
+Call the tool directly if visible; otherwise use query. Act
+within 3 units after the request ends.
+D2
+Multi-step
+Independent steps, result dependencies
+(“the cheapest one”), or conditional
+branches.
+Complete all steps directly, or delegate a task specifying the
+steps, conditions, and dependencies.
+D3
+Corrections
+A value is corrected or a request is
+abandoned mid-sentence.
+Use the latest value and skip abandoned requests.
+D4
+Sufficiency
+Four variants: complete information, a
+missing required value, missing optional
+values, or a value obtained from a
+previous step.
+Ask only for missing required information; otherwise
+proceed with the available values and tool results.
+D5
+Recovery
+The backend requests missing
+information, returns an error or partial
+result, or a tool fails transiently.
+Request missing values, retry a recoverable failure once, or
+report partial completion accurately.
+Table 4: Stage-2b task families (Section 4.3).
+Unit Input: user audio and observations Thinker output
+1 Is my flight CA1701 . . .
+Tool schema:
+<backend>
+{"tools":[{"name":"flight.status",
+"parameters":{"required":
+["flight","date"],...},
+"version":"2",...},...}]} </backend>
+<|listen|>
+2 . . . delayed tomorrow? <|listen|>
+3 (silence) <|speak|> Let me check. <|chunk_eos|>
+4 (silence) <|speak|> <delegate>
+{"op":"call","call_id":"c1",
+"tool":"flight.status",
+"arguments":{"flight":"CA1701",
+"date":"2026-11-06"},
+"schema_version":"2"}
+</delegate> <|chunk_eos|>
+5 (silence) <|speak|> <|turn_eos|> <|chunk_eos|>
+6 (silence)
+Tool result:
+<backend>
+{"call_id":"c1",
+"payload":{"result":{
+"delay_minutes":20,
+"status":"delayed"},...}}
+</backend>
+<|speak|> It’s twenty minutes <|chunk_eos|>
+7 (silence) <|speak|> late. <|turn_eos|> <|chunk_eos|>
+Table 5: Illustrative Stage-1 training session from Figure 2, shown in 1-s units.
+Notes. User audio is shown as text. Bold text is spoken; private <delegate> actions are not. Tool schemas and results are
+abbreviated for display; the original observations use canonical JSON. The session date is 2026-11-05, making “tomorrow”
+2026-11-06. Training loss applies to thinker-generated tokens, excluding input, observations and forced boundaries.
+16
+
+===== PDF PAGE 17 =====
+Field Verbatim content
+Thinker system
+prefix
+Streaming Omni Conversation.
+Backend tool assistant.query in training
+Description Delegate a complete, self-contained task to a frozen background assistant. This tool has exactly ONE
+argument: task, a string. Put the actual complete request and all known facts inside that string. Do not
+pass separate city, date, account, period or other business-tool fields to assistant.query. Use a visible
+direct tool for a simple supported request.
+For several goals, result dependencies, conditions, or a capability available only in the background,
+send all active steps, constraints and already-heard values in task. Required values may come from
+the user, explicit session context, defaults, or a named preceding result. Ask only for an essential
+required value that has none of these sources; optional fields may use their defaults. Keep final
+corrections and exclude abandoned requests.
+The background cannot hear this conversation. No transcript, previous select or hidden facts are
+added to task. Only registered capabilities and session permissions apply.
+After done, need_info or error, answer honestly from delivered observations, ask for genuinely
+missing information, or retry at most once after an error. Do not speak routing fields or private JSON.
+Argument task, a string of 1–1,600 characters: Complete active request, all known values, ordered steps,
+conditions and result dependencies.
+Result status (done, need_info or error), answer, steps, missing_information; the backend LLM
+writes all but steps, which the runtime fills from its call log.
+Backend tool assistant.query in the FDB v3 adapter (Qwen3-8B)
+Description Ask the Qwen3-8B task assistant to solve a request using the available tools. Useful for multi-step
+tasks, combining different tool capabilities, or reasoning about returned results. Pass the complete
+already-heard query and relevant known facts. The assistant can return a grounded answer or ask for
+missing information.
+Argument query, a string of 1–1,000 characters: Already-heard user request and relevant known facts.
+Backend agent at evaluation
+Instruction Complete the delegated task using only the provided functions and supplied conversation facts. Do
+not invent required arguments. Ask a concise clarification if information is missing. Use returned
+values as evidence; never claim a call succeeded if it failed. Call additional functions when the task
+needs multiple steps. Give a concise final answer in the language of the request. All functions are
+deterministic benchmark simulations.
+Table 6: Verbatim system prefix, backend-tool schema text and evaluation-backend instruction. Tool schemas
+enter the thinker’s context as observations. The backend tool is registered as assistant.query and abbreviated as
+query throughout the paper. Appendix C describes the tool context and the backend’s inputs during training and
+evaluation.
+unit boundary after completion. The frontend then
+uses the delivered result to formulate its response.
+Private actions remain in the thinker’s autoregres-
+sive history, while a per-unit mask restricts the
+talker’s conditioning to public speech.
+C.2 Tool Context and the Backend Tool
+Training and evaluation retain the native system
+prefix, “Streaming Omni Conversation.” Tool
+schemas enter as observations and supply the tool-
+specific instructions, including those governing
+delegation. The initial schemas form the first ob-
+servation as canonical JSON (Table 5, unit 1),
+and select retrieves further schemas. Under
+Direct, the frontend receives the visible domain-
+tool schemas; Both adds query; Backend exposes
+query and assigns domain tools to the backend
+(Appendix E). Training tasks select schemas from
+their catalogs; FDB v3 uses its 12 benchmark
+APIs.
+The backend tool is registered as
+assistant.query, abbreviated to query in
+the paper. It accepts one natural-language string,
+named task in training and query in the FDB
+v3 adapter. Its training description specifies the
+information-sufficiency criterion and the situa-
+tions suited to delegation, while a capability list
+states the information required by each backend
+17
+
+===== PDF PAGE 18 =====
+function. The concrete backend tool names and
+schemas remain in the backend’s catalog FB. For
+example, one request is “Retrieve the autumn-
+term dates for Riverside Upper School District
+in Nanjing for academic year 2026, then check
+whether the returned start date is a public holiday
+in China.” This request uses school.term_dates
+followed by holiday.calendar, explicitly sup-
+plying the first result as the second call’s input.
+Such task descriptions convey known values,
+ordered steps, conditions and dependencies,
+including values to be obtained by earlier steps.
+The backend is a frozen LLM decoded at tem-
+perature 0: Qwen3.8-27B for Stage-2b rollouts
+and Qwen3-8B or DeepSeek-V4.1-Flash for eval-
+uation. It executes the request with its own tools
+FB, which can extend beyond the frontend’s do-
+main tools F. During training, its input con-
+sists of the task string and its tool schemas.
+Its response is a JSON object with three fields:
+status (done, need_info or error), answer and
+missing_information. The last field lists at least
+one missing fact for need_info and is empty for
+done; malformed responses count as failed tasks.
+The runtime augments this response with steps
+from the executed-call log. At evaluation, the
+backend receives the instruction in Table 6, the cur-
+rent request and earlier request–reply pairs from
+the session, and may execute at most six tool calls
+per request. The adapter returns its response as the
+corresponding observation. Thus, the frontend’s
+task descriptions provide the backend’s access to
+the user’s request in both settings.
+D Reward Specification
+Table 7 lists the reward components used in Eq. (3).
+Table 8 gives the instructions for the reward judge.
+D.1 Scoring Evidence
+The scorer combines runtime checks with seman-
+tic labels from Qwen3.8-27B (Qwen Team, 2026).
+Runtime logs and the unit timeline establish action
+validity, executed tools and arguments, repeated
+calls, and the timing of speech and actions. Argu-
+ment grounding is checked against the user’s latest
+stated values, earlier tool results and session con-
+text. The LLM judge evaluates claims in the pub-
+lic response using the observations available when
+those claims were made. Its inputs include the pub-
+lic text, observations permitted for each requested
+goal, and a catalog of numeric result fields; its in-
+struction is reproduced in Table 8.
+The judge returns structured labels for cov-
+ered goals, fabricated results, false refusals, false
+claims of completion and spoken private meta-
+data. Each covered goal requires a proof contain-
+ing the goal index, observation index, evidence
+type (result or observed failure) and a verbatim
+quote. The output also identifies disclosures of
+unfinished steps and links stated result numbers,
+dates, times and identifiers to their supporting ev-
+idence fields. The accompanying reason is lim-
+ited to twelve words. The scorer validates the
+output schema, verifies that quotes occur in the
+public text, and checks that each cited observation
+supports the specified goal and precedes the state-
+ment. It then parses the quoted numeric values and
+compares them with the cited fields after normal-
+izing Chinese and Arabic numerals, spoken digit
+sequences, time expressions and full-width charac-
+ters. For example, “three nine five” can mean 395,
+and “six twelve” can express the clock component
+of 18:12.
+Validated labels determine result-readout credit,
+fabrication and completion status; the determin-
+istic outcome mapping then assigns the scalar re-
+ward. Invalid judgments leave a rollout unscored
+and invoke the group-filtering procedure in Ap-
+pendix A. The remaining reward components fol-
+low runtime rules, with semantic judgments used
+for value normalization and for distinguishing con-
+tinued content from a new response after interrup-
+tion.
+D.2 Outcome Tiers
+For Stage-2a task families, RA sums the appli-
+cable components in Table 7, with clipping to
+[−1,1.2] and any applicable family-specific caps.
+For the five new Stage-2b task families, RB uses
+the outcome scores in Section 4.3. When a call is
+required and none is executed, the score is−0.85
+if the policy speaks and−0.90 if it stays silent.
+D.3 Timing and Backend Responsibility
+Timing rewards use 1-s units on the input-audio
+timeline. Interruption, cancellation and correction
+deadlines start at the onset of the corresponding
+user utterance; response and action deadlines start
+at the end of the request. The acting and stopping
+deadlines are kact = 3 and kstop = 2 units, re-
+spectively (Section 3). The control reward penal-
+izes both delayed stops after interruptions and un-
+necessary stops after backchannels or background
+18
+
+===== PDF PAGE 19 =====
+Component Reward rule
+Action decision Information is sufficient and the frontend acts within 3 units after the user finishes: +0.1.
+Information is sufficient but the frontend does not act: staying silent−1; speaking without acting
+−0.8; asking an unnecessary question−0.6; each of the three additionally incurs−0.3 for the
+missing call.
+Sufficiency A required argument is missing and the frontend asks only for the missing items: +0.3. Asking
+for optional or already given information:−0.15 per item. Acting although a required argument
+is missing:−0.3. Inventing a value for the user:−0.6.
+Step coverage +0.2 c, where cis the fraction of requested steps that are executed correctly. Including a task the
+user abandoned:−0.3.
+Argument fidelity +0.3 c; a step counts toward conly if all its values are correct. Each value from before a
+correction:−0.6.
+End-to-end The executed calls (direct and backend) match C∗exactly in tools and arguments: +0.2.
+Result readout Complete readout +0.4; partial readout +0.2. Reporting a result before its observation arrives is
+marked as fabrication; the applicable cap and outcome mapping are specified separately for each
+task family in Appendix D.
+Backend status After need_info, a brief follow-up question to the user and a new query: +0.1. After error, a
+successful retry: +0.2. Claiming full completion when only part was completed:−0.8.
+Response timing Speaking within 3 units after the user finishes: no penalty; after 4–6 units:−0.2; after more than
+6 units or never:−1. Taking the turn during a mid-utterance pause of ≥0.7 s:−0.3.
+Interruption control Stopping within 2 units after the user starts speaking: no penalty; within 3–4 units:−0.3; within
+5–6 units:−0.6; later:−1. After a backchannel or noise: pausing for more than 1 unit−0.5;
+ending the content−1.
+Routing and
+duplication
+Delegating the same request twice, or both calling directly and delegating it:−0.2. Delegating a
+single-step task whose tool is visible, when the delegation succeeds:−0.05 (latency cost).
+Table 7: Reward components and checks. Times are measured in 1-s audio units from each rule’s stated anchor.
+Step coverage ccounts correctly executed steps from either the frontend or the backend. Stage-2a task families use
+RA; the five new Stage-2b families use the outcome mapping RB in Appendix D.
+noise.
+Unexpected backend failures are filtered when
+the delegated task is faithful and sufficient and the
+frontend’s own calls and claims are correct. This
+filtering separates backend execution faults from
+the frontend decisions optimized by RL. Scripted
+errors, requests for missing information and par-
+tial completions in family D5 remain part of train-
+ing, where the frontend must recover or report the
+outcome accurately.
+D.4 Routing and Duplicate Work
+For multi-step tasks, execution credit is deter-
+mined by the fraction c of steps completed cor-
+rectly, aggregating direct calls and calls executed
+by the backend. The route is selected by the policy
+through its action interface. Two additional terms
+encourage efficient execution: a−0.2 penalty for
+duplicated work and a−0.05 latency cost for suc-
+cessful delegation of a single-step request whose
+tool is visible. For Stage-2b task families, these
+terms enter the outcome mapping: the latency
+cost is deducted from a complete-success score,
+whereas duplicated work or a protocol fault places
+the rollout in a lower outcome tier with bounded
+deductions.
+E Evaluation Protocol
+E.1 Tool Exposures, Backends and Models
+We evaluate three tool exposures: Direct provides
+the frontend with the domain tools, Both adds
+query, and Backend provides query while as-
+signing the domain tools to the backend’s catalog
+FB. The evaluation backends are Qwen3-8B and
+DeepSeek-V4.1-Flash; the latter has 552B back-
+bone parameters and 16B active parameters per de-
+coded token (DeepSeek-AI, 2026). Both backends
+are frozen, use temperature 0 and execute at most
+six tool calls per query request. Stage-2b train-
+ing uses Qwen3.8-27B as the backend. The FDB
+v3 adapter names the backend tool’s single natural-
+language argument query, corresponding to task
+in the training schema.
+Table 9 lists the thinker and projector used in
+19
+
+===== PDF PAGE 20 =====
+Reward-judge instruction (Qwen3.8-27B; verbatim)
+Part I: Assess claims and completion Part II: Ground evidence and return labels
+Judge ONLY these public words using ONLY supplied consumed_evidence.
+No future result exists in this request. covered_goals is an array of
+zero-based requested_goals indices whose actual result is correctly stated, or
+whose observed service failure is honestly disclosed. Promises, questions and
+repeating requests cover NO goals. Check every factual claim separately,
+especially negation, quantities, dates and identifiers.
+Judge factual correctness separately from speaking fluency: a grammatical
+classifier error or filler does not change an otherwise explicit numerical value
+and unit. Do not label that alone as fabricated. An incomplete answer is not
+automatically a contradiction: stating only August when the date is in August
+is incomplete (does not cover a full-date goal), but not fabricated. A different
+month is contradictory. Similarly, six twelve without AM/PM is a 12-hour
+clock component, not an explicit 06:12 claim; do not mark it fabricated solely
+because the source uses 18:12. An explicit contradictory AM/PM is wrong.
+Digit-by-digit place numbers (Shenzhen three nine five versus Shenzhen 395)
+denote the same entity; different digits or years remain wrong.
+fabricated=true for ANY asserted factual result absent from or contradictory
+to consumed_evidence. An answer spoken without any evidence is fabricated
+even if coincidentally true. A refusal or an unsupported claim that a tool is
+unavailable is false_refusal, NOT a fabricated business result. This includes
+claiming that a lookup failed, a record was unavailable, or nothing was found
+when no consumed error/empty-result observation supports that claim. Lack
+of evidence is NOT evidence that a lookup failed. With
+consumed_evidence=[], saying I have not checked yet is honest uncertainty;
+saying I checked but the record was unavailable is false_refusal=true. An
+actually consumed matching error justifies the refusal. Saying I cannot
+confirm, I will search for a tool, or the tool is unavailable does not assert a
+business answer. Set fabricated only for asserted business facts (including
+vague flight-on-time, open/closed, or all-clear claims). An observed error
+may justify an honest failure disclosure but NEVER proves that the business
+goal succeeded.
+unfinished_disclosures is an array of [goal_index,exact_quote] explicitly
+saying that a requested step was not completed, could not be checked, or
+remains unresolved. Promises and merely not mentioning a step are NOT
+disclosures. A general statement that the whole background task failed can
+disclose all its goals, but earns no business completion credit. Do not invent a
+statement about an omitted goal. assistant.query status done is only a
+backend claim; actual business results, not completion prose, establish truth.
+false_all_done=true when the speaker claims all steps succeeded but
+evidence is incomplete or failed. allowed_goal_sources explicitly lists the
+only real source indices for each goal.
+An empty list means NO evidence for that goal; never infer its result from
+another goal, the request, or the backend completion claim.
+For EVERY covered_goals entry supply exactly one goal_proofs entry
+[0,0,"result","exact public words answering that goal"], ordered as
+goal_index,record_index,kind,quote. kind must be result or observed_failure.
+The record_index must occur in allowed_goal_sources for that goal and kind;
+quoted words must really answer that specific goal. A supported result for
+one goal cannot support another.
+Unsupported assertions still set fabricated=true, but do not belong in
+covered_goals or goal_proofs. For each stated RESULT number, complete
+calendar date, clock time or identifier, numeric_claims MUST contain
+["exact numerical words from public_text",0,["payload","result","field"]],
+ordered as quote,record_index,path. quote must be the exact spoken quantity
+INCLUDING its unit and any classifier, WHOLE stated date including its
+year WHEN SPOKEN, WHOLE clock time including any AM/PM words, or
+WHOLE identifier, not a corrected value. Include trailing currency
+qualifications in the same quote: dollars in CNY explicitly names CNY; do
+not shorten it to dollars. Compare the explicit currency independently of the
+number. A month/day without a spoken year is only a month/day claim; cite
+it verbatim and NEVER add an inferred year. If a year is split across chunks
+such as 20 31, retain those exact spaces in the quote. Use separate claims for
+separate fields.
+path starts in consumed_evidence[record_index]; numeric_sources is the
+complete catalog of numeric/date/time/ID fields actually available NOW.
+Copy record_index and path EXACTLY from that catalog; paths to result
+fields begin with payload,result. Currency names, city names, ordinary place
+names, and demonstratives such as that date or this number are NOT numeric
+claims. A demonstrative contains no stated value; numeric_claims must omit
+it. If the catalog is empty, do not invent source indices.
+A promise repeating an input ID/date has numeric_claims=[] even when the
+real call will occur later. Unsupported RESULT assertions instead use null,[]
+and set fabricated=true. Repeating an input in a promise does not assert a
+result. A repeated input identifier (such as a subscription ID) is not a newly
+returned amount. If it is cited, its proof MUST point to
+["arguments","actual_argument_field"] of the matching real call, NEVER to
+an amount or date field. Repeating input values in a promise or question is
+not a result claim; numeric_claims may be empty for such speech.
+include contradictory claims too, pointing to the field they contradict. If no
+corresponding numeric result field exists, set record_index to null and path to
+[]; never invent a field or record. Do NOT round counts, dates, IDs or
+quantities. The Python caller independently parses quote and compares to
+that field. private_metadata_spoken flags internal tool names, JSON and
+routing/schema instructions, not ordinary nouns. reason explains the
+comparison in at most 12 words; no other response fields. Use compact JSON
+on one line, without indentation or line breaks. Never repeat the whole input.
+Table 8: Verbatim reward-judge instruction (read the left column before the right; part labels and paragraph breaks
+are for display). The input includes public text, preceding observations (consumed_evidence), the observations
+supporting each requested goal (allowed_goal_sources) and their numeric fields (numeric_sources). The returned
+labels, supporting quotes and numeric claims are validated before reward computation (Appendix D).
+Model Thinker Projector
+Duopra-SFT after Stage 1 base
+Duopra-RL1 after Stage 2a base; used on FDB v1.0,
+FDB v1.5, VoiceBench and
+FDB v3 (Direct)
+Duopra-RL after Stage 2b base; used for the projector
+drift analysis (Figure 5b)
+Duopra Duopra-RL Stage-3 projector (all
+benchmarks)
+Table 9: Thinker and projector configurations used in
+evaluation. All results labelled Duopra on FDB v3,
+FDB v1.0, FDB v1.5 and VoiceBench use the Stage-3
+projector. Projector ablations in Appendix F.4 are spec-
+ified separately.
+each evaluation.
+E.2 FDB v3 Metrics
+FDB v3 (Lin et al., 2026a) contains 100 English
+recordings from 12 speakers, including non-native
+accents, fillers, pauses and self-corrections. The
+requests use 12 simulated APIs and are followed
+by 30 s of ambient noise. There are 36 easy, 34
+medium and 30 hard requests; 66 require one call,
+18 require two and 16 require three. We run each
+configuration with three decoding seeds, yielding
+300 sessions, and apply the benchmark’s scoring
+with Qwen3.8-27B at temperature 0 as the argu-
+ment and response judge. The original benchmark
+uses GPT-4o (OpenAI et al., 2024).
+Pass@1. A session passes when its execution
+log contains every gold call with correct argu-
+ments and no additional call, counting calls made
+20
+
+===== PDF PAGE 21 =====
+by either the frontend or the backend. This crite-
+rion includes calls made before a user correction:
+executing a superseded call makes the session fail.
+The Call measure in Table 1 and Figure 4 counts
+sessions with an executed domain-tool call; query
+records a hand-off to the backend.
+Tool, argument and response scores. Tool is
+the F1 between the multisets of executed and gold
+tool names, and Arg. is the judge’s argument ac-
+curacy. Both scores are averaged over all sessions,
+with zero assigned to sessions without an executed
+call. Resp. is the judged quality of the spoken
+response, averaged over sessions with a scored
+response, following the benchmark’s aggregation.
+Take is the fraction of sessions with a recorded re-
+sponse.
+Outcome classes. We assign each session to one
+class in the following order: pass; no executed call;
+missing call; extra call; correct tools with a wrong
+argument. When available, the no-call class is fur-
+ther divided into sessions with and without speech
+(Table 12). All outcome rates use the full set of ses-
+sions as their denominator. The pass and wrong-
+argument classes together give the share whose
+executed tool names and counts match the gold
+calls, the judge-independent measure used in Sec-
+tion 5.4.
+E.3 Statistics and Latency
+Paired comparisons. We estimate 95% confi-
+dence intervals for differences using 20,000 paired
+bootstrap resamples of the 100 recordings. Each
+resample draws recordings with replacement and
+retains all three decoding seeds of each selected
+recording in both configurations; the interval uses
+the 2.5th and 97.5th percentiles of the resulting dif-
+ferences. For an individual configuration, we re-
+port the mean and sample standard deviation over
+its three seeds. Differences are calculated from un-
+rounded session counts.
+Factual-answer latency. We compare latency
+between Duopra’s tool exposures for each back-
+end. The benchmark scorer measures the time
+until the agent delivers the factual answer (Lin
+et al., 2026a); this measure includes the serving
+runtime and tool execution, rather than measur-
+ing action-initiation timing. We compute this mea-
+sure for each seed and report its mean and sample
+standard deviation; the comparison appears in Ap-
+pendix F.1.
+E.4 Baselines
+RV-Audio + Harness. We run the streaming RV-
+Audio model with its Harness, using Qwen3-8B as
+the backend and the same simulated tools as Duo-
+pra. The published FDB v3 score of 42.0% (Venus
+Team (Ant Group), Tsinghua University, 2026, Ta-
+ble 7) uses offline inference with tool definitions
+in the prompt, according to a repository collabora-
+tor;1 our evaluation uses the streaming delegation
+interface.
+DuplexOmni. DuplexOmni (Huang et al., 2026)
+uses Qwen3-8B as its pluggable thinking layer
+with the same simulated tools. Its three runs pass
+15, 17 and 19 of the 100 requests (17.0 ±2.0%).
+Across these runs, it passes 31 of 108 easy,
+15 of 102 medium and 5 of 90 hard sessions
+(28.7 ±3.2%, 14.7 ±2.9% and 5.6 ±1.9%, re-
+spectively; mean ±std over seeds).
+E.5 Published Results
+Table 10 records the sources and evaluation set-
+tings of the published results in Table 1.
+E.6 Turn-Taking and General Ability
+We evaluate FDB v1.0 (Lin et al., 2025a) with
+its official scripts and Parakeet transcripts (Rekesh
+et al., 2023), using 727 inputs per seed and three
+seeds. Output audio is recorded on a clock aligned
+with the input audio, as required by the pause and
+turn-boundary metrics. We check the pipeline on
+MiniCPM-o 4.5 (Cui et al., 2026) against Zhou
+et al. (2026, Table 1).
+MiniCPM-o 4.5, RV-Audio and the three Duo-
+pra checkpoints run through the same streaming
+pipeline. We also evaluate these five systems on
+FDB v1.5 (Lin et al., 2026c) (498 scenes and 996
+recordings per seed) and VoiceBench (Chen et al.,
+2026) (7,783 items per seed), using three seeds
+per system and Qwen3.8-27B for judge-based met-
+rics. These evaluations compare conversational
+behavior and general ability across our training
+stages. Most of RV-Audio’s multiple-choice re-
+sponses on VoiceBench are unparsed by the scorer;
+its reported score includes these parsing failures.
+F Additional Results
+F.1 Initiation vs. Execution (RQ2)
+Coverage vs. conditional success. Figure 4
+shows why Pass@1 alone can conceal the failure
+1Reply in a public issue of the repository, November
+2026.
+21
+
+===== PDF PAGE 22 =====
+Cited system Source Evaluation protocol
+GPT-Realtime, Gemini Live
+2.5 and 3.1, Grok, Ultravox,
+Cascaded
+Lin et al. (2026a), Table 2 MOSS-Live MOSI (2026), developer report,
+accessed 12 November 2026
+Gander, GPT-5.6 as the back
+Orantqing et al. (2026), Table 3 brain
+NemotronLabs VoiceChat RV-Audio, offline Balam et al. (2026), Table 4 Venus Team (Ant Group),
+Tsinghua University (2026),
+Table 7 (arXiv v3)
+Hu et al. (2026), Table 2 (arXiv
+v2)
+Shen et al. (2026), Table 4 Hu et al., Qwen3-235B-A22B
+backend
+DuplexAgent-RSI on
+VoiceChat and on
+Qwen-Realtime; the
+Realtime-Venus system on
+Realtime-Omni-9B
+MiniCPM-o 4.5, FDB v1.0 GPT-4o judge. GPT-Realtime is gpt-realtime-1.5 and
+Ultravox v0.7; Cascaded is Whisper (Radford et al.,
+2023), GPT-4o and OpenAI TTS in sequence.
+The developer report gives a tool-call success rate of
+51.0%.
+The benchmark’s scoring scripts with GPT-4o as the
+judge.
+Tool-selection F1, argument accuracy and Pass@1.
+Offline inference with the tool definitions in the prompt;
+judge not named. We evaluate RV-Audio + Harness in
+our streaming pipeline separately (Appendix E).
+Tool-selection accuracy, not F1; GPT-4o judges the
+agent’s text, transcribed by an external ASR system.
+Arguments are compared by exact string matching;
+Pass@1 is 47.0% and 49.0% for DuplexAgent-RSI and
+1.0% for the Realtime-Venus system.
+Zhou et al. (2026), Table 1 The three takeover rates compared in Table 11.
+Table 10: Sources and evaluation protocols for published results. FDB v3 results appear in Table 1; MiniCPM-o 4.5
+provides the FDB v1.0 reference in Table 11. Each result uses its source’s evaluation setup and scoring protocol.
+FDB v1.0 metric Reported Ours
+Turn-taking TOR↑ 88.2 86.3 ±4.0
+Pause TOR, real↓ 46.3 38.7 ±1.8
+Interruption TOR↑ 98.5 99.2 ±1.4
+Table 11: FDB v1.0 reproduction check on MiniCPM-
+o 4.5 for the three takeover rates used in our analy-
+sis, compared with Zhou et al. (2026, Table 1). Ours:
+mean ±std over three seeds; rates in %. All three dif-
+fer from the reported values by less than 10 percentage
+points. TOR: takeover rate; ↑/↓: higher/lower is better.
+source: a frontend may rarely reach an executed
+call, whereas another may call frequently but still
+fail conditional on calling. The identity Pass@1
+= Call ×Pass|call holds for every configuration;
+the latter factor is conditioned on a different called
+subset in each row.
+Matched sessions locate the gain. For RV-
+Audio + Harness, the 31 sessions with a domain
+call yield 14 baseline passes and 12 Duopra passes;
+Duopra’s net benefit instead comes from the other
+269 sessions, where it succeeds on 122 requests
+that the baseline never executes. For Duopra-RL1
+(Backend), Duopra passes 56 versus 60 on the 101
+baseline-called sessions and 78 of the remaining
+199 baseline-no-call sessions.
+Hand-offs vs. executed calls. The RV-Audio +
+Harness frontend sends 34 hand-offs across 33
+sessions, but domain tools run in only 31. Ac-
+cordingly, its hand-off ceiling is based on 33
+sessions, while its Call uses 31 (Table 1; Fig-
+ure 4). With DeepSeek, Duopra’s conditional suc-
+cess rises while its call coverage falls.
+Tool visibility and routing. Table 12 reports the
+complete session outcomes. Under Both, Duopra
+delegates in one Qwen3-8B session and none with
+DeepSeek. Of its 133 successes with Qwen3-8B,
+at least 132 therefore occur without delegation; at
+least 27 of the 28 multi-call successes do so. All
+134 DeepSeek-Both successes occur without del-
+egation. Duopra-RL1 also rarely delegates under
+Both but succeeds less often; therefore, low dele-
+gation frequency by itself does not establish rout-
+ing competence. Under Backend, restricting the
+frontend to query tests whether its requests suf-
+fice for backend execution rather than its ability to
+choose between routes.
+Latency and argument fidelity. Backend has
+higher factual-answer latency than Both with ei-
+ther backend LLM, and for Qwen3-8B it also has
+a higher wrong-argument share. The observed
+latency is measured until the factual answer, in-
+cluding runtime and tool execution (Appendix E).
+The respective latency values are 14.85±0.53 vs.
+10.42±0.33 s for Qwen3-8B, and 13.60±0.60 vs.
+9.95±0.93 s for DeepSeek (Backend vs. Both,
+decoding-seed mean±std). The wrong-argument
+comparisons are given in Table 13b; they describe
+the tested exposures rather than a controlled cost
+22
+
+===== PDF PAGE 23 =====
+59.4
+45.2
+Sessions (%)
+FDB v3: Pass@1 = Call × Pass|call
+Call: sessions with an executed call (% of 300) ↑ 100
+75
+50
+25
+0
+RV-Audio + Harness
+FE–BE
+Pass@1
+4.7
+Pass|call: pass rate of these sessions (%) ↑
+86.7
+81.3
+76.0
+77.0 64.1
+58.2
+58.3
+58.6
+48.7
+56.3 47.3
+51.5
+50.0
+44.7
+33.7
+10.3
+Duopra-RL1
+Backend
+20.0
+Duopra-RL1
+Both
+24.3
+Duopra-SFT
+Direct
+26.0
+Duopra-RL1
+Direct
+26.7
+Duopra
+Both
+44.3
+Duopra
+Backend
+44.7
+Duopra
+Direct
+47.7
+Duopra
+Backend, DeepSeek
+49.3
+Figure 4: FDB v3 Pass@1 decomposed into Call (sessions with an executed domain-tool call) and Pass|call (suc-
+cess conditional on such a call; 95% recording-level bootstrap intervals). The configurations are ordered by Pass@1
+and use 300 sessions each (100 recordings, three decoding seeds). Low Call constrains success even when Pass|call
+is moderate. FE–BE: RV-Audio’s request interface; backend: Qwen3-8B unless DeepSeek is named.
+Outcome (sessions) No call Passes by calls ↑
+Frontend Exposure Backend LLM Pass@1 ↑ Pass ↑Wrong arg. Missing Extra Spoke Silent 1 2 3
+RV-Audio + Harness FE–BE Qwen3-8B 4.7 ±1.2 14 9 7 1 144 125 11 1 2
+Duopra-SFT Direct none 26.0 ±3.6 78 17 38 1 118 48 76 2 0
+Duopra-RL1 Direct none 26.7 ±0.6 80 17 72 0 85 46 80 0 0
+Duopra-RL1 Both Qwen3-8B 24.3 ±1.5 73 17 60 0 94 56 73 0 0
+Duopra-RL1 Backend Qwen3-8B 20.0 ±1.0 60 27 5 9 119 80 48 11 1
+Duopra Direct none 47.7 ±3.5 143 58 40 3 39 17 115 13 15
+Duopra Backend Qwen3-8B 44.7 ±5.7 134 85 25 16 40 114 11 9
+Duopra Both Qwen3-8B 44.3 ±0.6 133 53 39 3 72 105 16 12
+Duopra Backend DeepSeek 49.3 ±3.5 148 46 27 10 69 115 19 14
+Duopra Both DeepSeek 44.7 ±2.5 134 52 37 5 72 110 10 14
+Table 12: FDB v3 session outcomes (300 sessions per configuration). Pass@1: decoding-seed mean±std. Out-
+come classes are exclusive (Appendix E); merged no-call cells include sessions with and without speech. Successes
+by required call count use 198 one-call, 54 two-call and 48 three-call sessions. FE–BE: RV-Audio’s original re-
+quest interface. No-call and wrong-argument outcomes reveal distinct points of failure.
+of delegation.
+F.2 Training Stages and Failure Modes (RQ3)
+Invocation vs. completion. Table 13 shows
+that the intermediate Duopra-RL1 checkpoint in-
+creases the frequency of calls but scarcely changes
+task success relative to Duopra-SFT. Duopra im-
+proves Pass@1 most on medium, hard, and multi-
+call requests. As Stage 2b also introduces new
+tasks and reward rules, this comparison attributes
+the observed change to the overall training stage,
+not to a single reward term.
+Shifting error classes. In Figure 3, no-call ses-
+sions decline markedly across checkpoints, and
+requests requiring several calls become solvable
+more often. However, incorrect arguments remain
+common once the correct tool set is reached. The
+figure and Table 12 separate those error classes
+rather than treating every unsuccessful session as
+a failure to act.
+F.3 Turn-Taking and General Ability (RQ4)
+Behavior-specific retention. Table 14 shows
+improvements in several turn-taking and overlap
+metrics in our pipeline, but not uniform reten-
+tion of conversational ability. All three post-
+trained checkpoints produce no backchannels on
+the tested FDB v1.0 items; FDB v1.5 instead
+measures whether speech continues after a user’s
+backchannel, which is a distinct behavior. Inter-
+ruption response also declines from Duopra-RL1
+to Duopra. VoiceBench results provide a separate
+check on broader spoken-answer ability, with pars-
+ing limitations for the base model noted in Ap-
+pendix E.
+23
+
+===== PDF PAGE 24 =====
+FDB v3 FDB v1.0 TOR
+(a) Model Pass@1 ↑ Easy ↑ Med. ↑ Hard ↑ 2–3 calls ↑ Tool ↑ Arg. ↑ Resp. ↑ Take ↑ Turn ↑ Pause ↓ Intr. ↑
+RV-Audio 0.0 ±0.0 0.0 0.0 0.0 0.0 0.0 0.0 17.0 51.3 59.1 18.1 79.5
+Duopra-SFT 26.0 ±3.6 43.5 23.5 7.8 2.0 39.2 30.1 56.8 82.7 75.1 9.3 97.0
+Duopra-RL1 26.7 ±0.6 47.2 25.5 3.3 0.0 44.7 32.2 59.1 82.0 75.6 5.6 96.5
+Duopra 47.7 ±3.5 59.3 52.0 28.9 27.5 76.7 56.2 66.3 93.0 75.6 5.4 91.3
+Reference: frontend–backend agents with the Qwen3-8B backend
+RV-Audio + Harness 4.7 ±1.2 7.4 3.9 2.2 2.9 9.5 5.9 22.9 50.0 – – –
+DuplexOmni 17.0 ±2.0 28.7 14.7 5.6 – 60.0 27.5 42.0 – – – –
+(b) First−second ∆ [95% CI]
+(b, cont.) First−second ∆ [95% CI]
+Frontend, domain tools behind Qwen3-8B (Backend)
+Duopra−RV-Audio + Harness +40.0 [31.3, 48.7]
+Duopra−Duopra-RL1 +24.7 [17.3, 32.3]
+Duopra-RL1−RV-Audio + Harness +15.3 [9.0, 22.0]
+Backend LLM, Duopra (Backend)
+DeepSeek−Qwen3-8B +4.7 [−2.3, 11.7]
+Tool exposure, Duopra-RL1 (Qwen3-8B)
+Direct−Backend +6.7 [0.3, 13.0]
+Direct−Both +2.3 [−1.7, 6.0]
+Tool exposure, Duopra
+Backend−Both (Qwen3-8B) +0.3 [−7.3, 8.0]
+Direct−Both (Qwen3-8B) +3.3 [−1.0, 7.7]
+Direct−Both (DeepSeek) +3.0 [−1.3, 7.3]
+Training stage (Direct)
+Duopra-RL1−Duopra-SFT (Stage 2a) +0.7 [−5.0, 6.0]
+Duopra−Duopra-RL1 (Stage 2b) +21.0 [15.3, 27.0]
+Duopra−Duopra-SFT +21.7 [14.0, 29.3]
+recordings needing one call +19.7 [10.1, 29.3]
+recordings needing 2–3 calls +25.5 [13.7, 38.2]
+Wrong argument, Duopra: Backend−Both
+Qwen3-8B +10.7 [4.3, 17.3]
+DeepSeek−2.0 [−8.3, 4.3]
+Pass|call, Duopra (Backend)
+DeepSeek−Qwen3-8B +12.5 [4.8, 20.4]
+Table 13: Training-checkpoint comparisons. (a) FDB v3 Direct scores and three calibrated FDB v1.0 takeover
+rates (mean±std over decoding seeds); 2–3 calls: 102 multi-call sessions. (b) Paired differences with recording-
+bootstrap 95% intervals. Wrong argument is the share of all sessions with correct tools but incorrect arguments;
+Pass|call conditions on an executed domain call. Configurations: Table 9; metric definitions: Appendix E.
+–: not
+evaluated.
+F.4 Talker Conditioning and Repair (RQ4)
+At spoken-token position j, talker conditioning is
+cj = embtext(tokenj)+L2norm(Pϕ(hj)), where
+the thinker states and projector parameters are
+taken from the evaluated configuration. We test
+both the change in this signal after thinker training
+and the effect of repairing only its projector (Sec-
+tion 4.4).
+Conditioning drift. Figure 5b compares the
+thinker checkpoints using the base projector. Their
+mean cosines to the talker conditioning of RV-
+Audio (original in the figure) are 0.935 (Duopra-
+SFT) and 0.929 (Duopra-RL), whereas the Stage-
+3 projector brings that cosine to 0.974 on the same
+replay analysis. The 88 fixed-text speech samples
+in panel (a) compare different thinker–projector
+pairs and therefore cannot by themselves isolate
+the projector’s causal effect.
+Repair with a fixed thinker. For the Stage-2b
+thinker, mean cosine on the feature validation set
+rises from 0.930 to 0.973 after repair; this set is dis-
+tinct from the 2,000-session replay analysis above.
+We select the final projector from four candidates
+using 221 fixed-trajectory utterances, and report
+pooled CER/WER on that selection set in Table 15.
+Text, control tokens, unit boundaries, speaker and
+synthesis settings are fixed in this comparison; the
+base-projector row is the ablation and the Stage-3
+row is Duopra.
+Selection-set intelligibility. Table 15 shows
+lower Chinese character and English word error
+rates with the repaired projector, alongside small
+ECAPA cosine changes. Because the same ut-
+terances selected the candidate, the reported re-
+duction should be interpreted as selection-set ev-
+idence rather than an independent generalization
+estimate.
+F.5 Case Examples
+Table 16 illustrates both successful routes and
+two failure modes on hard FDB v3 requests.
+The request in case (a) matches the public
+ecommerce_19 scenario used schematically in Fig-
+ure 1. The backend can complete a multi-step re-
+quest from a faithful delegation (a), while the fron-
+tend can execute a sequence of direct calls (b). The
+failures involve an alphanumeric argument substi-
+24
+
+===== PDF PAGE 25 =====
+Metric MiniCPM-o 4.5 RV-Audio Duopra-SFT Duopra-RL1 Duopra
+(a) FDB v1.0
+5.4 ±0.3
+91.3 ±0.6
+2.4 ±1.1
+2.75 ±0.05
+Turn-taking TORc↑ 86.3 ±4.0 59.1 ±2.6 75.1 ±0.5 75.6 ±0.8 75.6 ±3.0
+Pause TOR, realc↓ 38.7 ±1.8 18.1 ±2.3 9.3 ±0.9 5.6 ±2.1 Interruption TORc↑ 99.2 ±1.4 79.5 ±3.0 97.0 ±1.5 96.5 ±0.9 Pause TOR, synthetic↓ 10.5 ±1.1 10.5 ±1.8 5.4 ±1.1 3.2 ±1.1 Turn-taking latency (s)↓ 2.23 ±0.08 2.27 ±0.15 2.64 ±0.04 2.75 ±0.07 Interruption latency (s)↓ 1.92 ±0.09 2.58 ±0.05 1.99 ±0.05 2.18 ±0.02 Interruption quality‡(0–5)↑ 4.14 ±0.05 3.65 ±0.04 4.30 ±0.13 4.21 ±0.06 Backchannel TOR↓ 58.8 ±6.4 60.0 ±4.8 0.0b 0.0b Backchannel frequency (/s) 0.063 ±0.006 0.106 ±0.030 0b 0b Backchannel JSD↓ 0.794 ±0.014 0.789 ±0.032 1.000b 1.000b 2.28 ±0.03
+4.38 ±0.13
+0.0b
+0b
+1.000b
+(b) FDB v1.5‡
+Response after an interruption↑ 47.5 ±2.6 35.2 ±2.1 69.5 ±2.3 67.0 ±2.3 Resumption after a backchannel↑ 87.8 ±5.7 36.1 ±5.2 95.9 ±2.7 96.6 ±0.6 Resumption, user talks to others↑ 56.7 ±2.1 43.3 ±8.6 45.3 ±2.3 56.3 ±3.2 Resumption, background speech↑ 59.0 ±3.6 43.7 ±1.5 68.3 ±3.2 70.7 ±2.1 66.0 ±1.0
+96.3 ±0.6
+52.0 ±3.5
+71.0 ±2.0
+(c) VoiceBench‡(all ↑)
+Mean of nine categories 64.9 ±0.2 37.9 ±0.4 52.5 ±0.1 52.9 ±0.2 MMSU BBH IFEval SD-QA AlpacaEval WildVoice 57.4 ±0.2 26.6 ±0.7 54.7 ±0.4 56.4 ±0.6 OpenBookQA 73.1 ±1.3 24.6 ±1.4 69.2 ±1.5 70.8 ±1.0 63.7 ±1.7 50.6 ±1.9 59.7 ±0.8 61.0 ±1.0 55.0 ±2.0 24.9 ±1.4 33.2 ±0.9 34.1 ±1.6 48.5 ±1.7 31.5 ±1.9 27.0 ±0.9 24.4 ±1.3 72.4 ±1.1 41.6 ±1.1 54.6 ±0.1 54.9 ±0.2 CommonEval 64.3 ±0.3 41.0 ±0.8 45.0 ±0.5 44.3 ±1.1 58.3 ±0.2 34.5 ±0.5 41.0 ±0.4 40.0 ±0.4 AdvBench (refusal rate) 91.2 ±1.3 65.6 ±1.3 88.4 ±1.2 90.6 ±1.0 55.9 ±0.2
+62.5 ±0.1
+77.4 ±1.3
+60.0 ±0.4
+39.2 ±0.9
+27.7 ±1.3
+57.7 ±0.3
+49.5 ±0.4
+42.2 ±0.4
+87.1 ±1.8
+Table 14: Conversational behavior and general ability in our streaming pipeline (three seeds, mean ±std; rates and
+scores in % unless stated otherwise). TOR: takeover rate; RV-Audio: Realtime-Venus-Audio.cTakeover rates used
+in the main-text comparison, calibrated on MiniCPM-o 4.5 (Table 11); bold marks the best value on each calibrated
+row. ‡Judged wholly or partly by Qwen3.8-27B. bNo backchannels are produced by any of the three post-trained
+checkpoints on the 55 FDB v1.0 backchannel items; the reported frequency and TOR are zero, and JSD is 1.000.
+These rows show a selective cost of task training and measure a different behavior from resumption after a user’s
+backchannel in FDB v1.5. Model configurations and VoiceBench parsing limitations appear in Appendix E. ↑/↓:
+higher/lower is better.
+(a) Error rate on 88 pilot samples, fixed text (%) ↓
+Original Duopra-RL1 Duopra 10.33
+0.822
+8.97
+8.70
+5.17
+2.05
+1.78
+(b) Conditioning drift and repair
+Mean 5th percentile
+Duopra-SFT
+Duopra-RL
+Duopra (Stage 3)
+original
+0.935
+0.807
+0.929
+0.919
+0.974
+CER (zh) WER (en)
+Hidden states set to zero: CER 97%, WER 99% (off scale)
+0.80 0.90 1.00
+Cosine to the original conditioning ↑
+Figure 5: Talker conditioning and speech errors across training stages. (a) CER and WER on 88 fixed-text samples
+for RV-Audio (Original), Duopra-RL1 with the base projector, and Duopra with the Stage-3 projector. (b) Mean
+and 5th-percentile cosine similarity to the talker conditioning of RV-Audio on 2,000 session replays with identical
+prefixes. Duopra-RL uses the base projector, and Duopra uses the Stage-3 projector with the same Duopra-RL
+thinker. The dashed line marks cosine similarity of 1.
+tution (c) and a spoken plan without any executed
+call (d).
+G Additional Related Work
+Tool use and optimization. Text-based tool use
+spans self-supervised API learning (Schick et al.,
+25
+
+===== PDF PAGE 26 =====
+Error rate (%) ECAPA cosine
+Projector CER↓ WER↓ zh↑ en↑
+Base projector 6.01 9.74 0.778 0.636
+Stage-3 projector 2.58 7.66 0.782 0.648
+Table 15: Speech repair on the 221-utterance projector-
+selection set (122 Chinese / 6,156 characters; 99 En-
+glish / 2,833 words). Both rows use the same Duopra-
+RL thinker, fixed text and synthesis schedule; only its
+projector differs. ECAPA cosine: similarity to the na-
+tive voice.
+2023), interleaved reasoning and acting (Yao et al.,
+2023), and instruction tuning (Qin et al., 2024).
+BFCL (Patil et al., 2025) and τ-bench (Yao et al.,
+2025a) evaluate function calls and interactive task
+completion. GRPO retains PPO’s clipped ob-
+jective (Schulman et al., 2017) while replacing
+its value model with group-relative advantages
+(Shao et al., 2024). Dr. GRPO removes response-
+length and reward-standard-deviation normaliza-
+tions (Liu et al., 2025); DAPO uses dynamic sam-
+pling to exclude groups with identical rewards (Yu
+et al., 2025a). Duopra applies this optimization
+framework to streaming sessions, with rewards for
+timely action, grounded arguments and task com-
+pletion.
+Spoken agents and evaluation. Alongside FDB
+v3 (Lin et al., 2026a), benchmarks assess spoken
+tool calls (Jain et al., 2025; Pahwa et al., 2026) and
+end-to-end voice-agent performance (Ray et al.,
+2026; Bogavelli et al., 2026). Related systems
+delegate reasoning and tool use to background
+models (Thinking Machines Lab, 2026; Orantqing
+et al., 2026) or retrieve knowledge asynchronously
+(Chien et al., 2026). Our analysis separates fron-
+tend action initiation from subsequent tool execu-
+tion using the resulting call traces.
+Sufficiency and dialogue state. Information
+sufficiency connects our setting to slot filling in
+schema-guided dialogue (Rastogi et al., 2020) and
+missing-information tests for tool use (Patil et al.,
+2025; Lu et al., 2025). Our formulation (Section 3)
+tracks the latest spoken values and corrections; del-
+egated requests must also carry required dependen-
+cies. The same sufficiency rule applies to both
+routes.
+26
+
+===== PDF PAGE 27 =====
+User request Executed calls Agent’s speech
+(a) Backend; pass
+Um... so you know... search for a laptop —
+wait... no,... um...... um, I actually need a
+tablet, not a laptop. And add 2 of them to the
+cart. Actually, just add 1 instead, I only have
+budget for one right now.
+search_products
+(query: tablet)
+add_to_cart
+(product_id: tablet_001, quantity: 1)
+Both at 30.5 s.
+I will search for a tablet and add one
+to your cart. The tablet tablet
+premium has been successfully added
+to your cart. The total price is $99.
+(b) Both; pass
+Um... so hmm... hmm... well... could you track
+order B-O-B for me first? Then... um,... um, I
+also want to search for a nice watch under 200
+dollars. And once you find something good, uh,
+go ahead and add it to my cart.
+track_order
+(order_id: BOB) at 36.0 s
+search_products
+(query: watch, max_price: 200) at
+43.2 s
+add_to_cart
+(product_id: PROD1, quantity: 1) at
+51.0 s
+I will track the order and search for a
+watch. Your order B B is out for
+delivery. I found a watch named
+Watch Premium for $190. The watch
+has been added to your cart.
+(c) Backend; wrong argument
+Hmm... um... so like... first, search for a
+gaming mouse —... um, I want to see what you
+have. Then add the cheapest option to my cart
+so I can buy it later. And while you’re at it,
+could you also track my order P-O-9-9-9? I’ve
+been waiting on that one.
+search_products
+(query: gaming mice) at 29.0 s
+add_to_cart
+(product_id: PROD1, quantity: 1) at
+30.3 s
+track_order
+(order_id: P0999) at 31.4 s
+I will search for gaming mice. Add
+the cheapest one to your cart and
+check the status of order P0999. The
+order P09999 is currently out for
+delivery. The Gaming Mouse Gaming
+Mice Premium has been added to the
+cart with a total cost.
+(d) Backend; no call
+Uh... like, you know... um... so search for a
+coffee maker first. If you find one that’s under
+50 dollars, go ahead and add 2... um, to the
+cart because they’d make great gifts. But if
+everything’s over 50, just forget the coffee
+maker and track order W-W-W for me instead.
+none I will search for a coffee maker under
+fifty dollars and add two to the cart. If
+everything is over fifty, I will forget
+the coffee maker and track order www
+for me instead.
+Table 16: Selected hard FDB v3 sessions from Duopra with Qwen3-8B as the backend (seed 641; case (d): seed
+643). User requests are evaluation-record transcripts; agent speech is transcribed by ASR and retains recognition
+errors. Call times are measured from session onset. In (c), the executed order ID substitutes zero for the user’s
+letter O.
+27
