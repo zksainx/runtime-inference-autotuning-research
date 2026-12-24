@@ -1,0 +1,268 @@
+{
+  "record": "mi308x-dsv41-codesign-2026-12-24",
+  "created_utc": "2026-12-24",
+  "scope": "Append-only read-only audit pinning the locked co-design stack for Proposals 08 and 09: MiniSkydive Harness (1d828838) x SGLang AMD MI308X branch dev-308x (ff17c3fad0) + paired AITER (533886207) x DeepSeek-V4.1-Flash on 2x 8x AMD Instinct MI308X (gfx942, 192 GB HBM3/GPU, 400 GB/s RDMA). Records release notes inside the sglang repo, historical MI308X reports in the parent workspace (explicitly distinguishing their earlier commits), MiniSkydive technical report benchmarks, HuggingFace config verification, and a refinement to the earlier vllm-omni hybrid_checkpoint.py reading. Earlier 2026-12-23 evidence files remain unchanged.",
+  "locked_hardware_and_model": {
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "license": "MIT",
+    "architecture_verified_from_hf_config_and_sglang": {
+      "num_hidden_layers": 40,
+      "hidden_size": 5120,
+      "n_routed_experts": 384,
+      "num_experts_per_tok": 6,
+      "n_shared_experts": 1,
+      "moe_intermediate_size": 2304,
+      "o_groups": 8,
+      "sliding_window": 128,
+      "kv_source_layer_ids": [2, 8, 14, 20],
+      "compression_ratios": {
+        "layers_0_1": 0,
+        "layers_2_19": 2,
+        "layers_20_39": 1
+      },
+      "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+      "engram_layer_ids": [1, 14],
+      "engram_num_embeddings": [384006168, 384016682],
+      "engram_max_ngram_size": 4,
+      "speculative_draft": "DSpark (3-stage, block_size=5, 6 verify tokens/step)",
+      "vision_stack": "DeepSeek-ViT + Aligner (deepseek_v41_vit.py)"
+    },
+    "weight_and_state_accounting_single_node_8x_mi308x": {
+      "node_hbm_gb": 1536,
+      "routed_experts_fp4_gb": 288.78,
+      "engram_fp8_gb": 202.76,
+      "engram_fp8_gib": 188.83,
+      "engram_placement": "HBM sharded across 8 GPUs (~25.34 GB/GPU per node)",
+      "dense_vit_dspark_est_gb": 18.46,
+      "total_packed_weights_est_gb": 510.0,
+      "dev_308x_kv_layout_bytes_per_row_explicit_v41_fp8_flags": {
+        "required_env_flags": [
+          "SGLANG_DSV41_GFX942_V41=1",
+          "SGLANG_DSV4_KV_LAYOUT=v41",
+          "SGLANG_DSV41_MTP5_FUSED=read|insert",
+          "SGLANG_DSV41_AITER_FP8_INDEXER=1",
+          "SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 (for ratio-1 candidate consumers when AITER page-8 probe passes)"
+        ],
+        "KVLayout.V41_fp8": 528,
+        "fp8_indexer_k_128d": 132,
+        "effective_global_rows_per_token": 2.5,
+        "global_bytes_per_token": 1650
+      },
+      "state_32k_logical_copy_mib": {
+        "c2_kv_3_sources": 24.75,
+        "c1_kv_1_source": 16.50,
+        "fp8_indexer_4_sources": 10.3125,
+        "swa_40_layers_128_effective_tok": 2.578125,
+        "swa_40_layers_page_pinned_range_mib": [5.15625, 10.3125],
+        "main_model_plus_effective_swa_mib": 54.140625,
+        "c2_pending_pair_ring_allocated_kib_no_spec": 24,
+        "c2_pending_pair_ring_allocated_kib_dspark6": 96,
+        "dspark_3_layer_effective_128_draft_swa_mib": 0.193359,
+        "total_no_dspark_with_ring_mib": 54.164,
+        "total_dspark6_with_ring_and_effective_draft_swa_mib": 54.428,
+        "increment_1k_tokens_global_mib": {
+          "kv_only_mib": 1.289,
+          "fp8_indexer_only_mib": 0.322,
+          "combined_mib": 1.611
+        }
+      },
+      "two_node_cluster": {
+        "nodes": 2,
+        "gpus_total": 16,
+        "hbm_total_gb": 3072,
+        "interconnect_stated_by_user": "400 GB/s RDMA NICs (Phase 0 verifies aggregate GB/s vs per-rail 400 Gb/s, GPU-NIC affinity, and GPUDirect RDMA)"
+      }
+    }
+  },
+  "local_code_and_artifact_audits": [
+    {
+      "repo": "/Users/zkx/mi308x-decode/dsv41-flash/sglang",
+      "branch": "dev-308x",
+      "commit": "ff17c3fad0503f8462724e492507f574e508951d",
+      "findings": [
+        {
+          "file": "RELEASE-NOTES-dsv41flash-gfx942.md",
+          "sha256": "7940964c7c29c3ce11429a14031d3d5c4e2f60ac898bccdc403a43b678403ed7",
+          "lines": "1-195",
+          "observation": "Documents earlier gfx942 decode milestones (A8W4 MegaMoE + Fused MLA V41 + FP8 Page-8 Indexer + DSPARK 5/1/6 at ISL 100K): ITL 28.07 ms (bs=4), 33.35 ms (bs=8), 46.11 ms (bs=16), 66.21 ms (bs=32, TPOT 16.50 ms, 15,329.5 tok/s, accept 3.845); 128K Prefill TTFT 25.818 s. Records that the earlier assembly Fused MLA kernel had a 31-bit byte-offset limit (2 GiB/cache), requiring --max-total-tokens 3800000 and forfeiting 5.4x of the KV pool."
+        },
+        {
+          "file": "python/sglang/srt/models/deepseek_common/amd/dsv41_mtp5_fused.py",
+          "lines": "3-7, 33-34, 101-121, 230-248, 295-305",
+          "observation": "In current dev-308x (ff17c3fad0), FlyDSL is the default attention path (environ.py:1778 SGLANG_DSV41F_ATTN_FLYDSL defaults True) and the old 31-bit ceiling is explicitly marked legacy (remaining only on the legacy verify_big check with prefill fallback). Also enforces 64 local attention heads and forward-mode checks on the gfx942 V41 fused target path."
+        },
+        {
+          "file": "python/sglang/kernels/ops/attention/dsv4/kv_layout.py",
+          "lines": "18-105",
+          "observation": "Defines KVLayout.V4 (584 B/row, page_align=576), KVLayout.V41 (512 data + 16 scale = 528 B/row, page_align=512, zero padding waste at page_size 128/256), and KVLayout.V41_FP4 (288 B/row)."
+        },
+        {
+          "file": "python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py",
+          "lines": "50-70, 135-139, 198-212, 1620-1800, 1835-1869",
+          "observation": "On gfx942 with explicit V41/FP8 env flags, select_dsv4_kv_layout() returns (KVLayout.V41, 'fp8'); _make_indexer_pool selects FP8 indexer (132 B/row, 8-slot pages for ratio-1 candidate consumers when probed). uses_draft_swa_ring() (:135-139) returns False under _is_hip, requiring target paged SWA mapping for the 3-layer DSpark draft. _make_pair_state_pool (:1835-1869) and get_compress_state_ring_size (:60-70) allocate request-scoped ratio-2 pending-pair rings."
+        },
+        {
+          "file": "python/sglang/srt/mem_cache/deepseek_v4_compress_state.py",
+          "lines": "105-206",
+          "observation": "CompressStatePool.transfer_indices for ratio=2 transfers the pending half-pair only on odd seq_len; truncating seq_len alone cannot reconstruct an overwritten odd-position half-pair."
+        },
+        {
+          "file": "python/sglang/srt/model_executor/pool_configurator.py",
+          "lines": "1285-1335",
+          "observation": "_resolve_swa_prefix_tails / --swa-prefix-tails reserves radix SWA tail headroom (default 4 x max_running_requests in cap mode) for prefix reuse, without external commit frontiers or multi-pool rollback."
+        },
+        {
+          "file": "python/sglang/srt/mem_cache/unified_radix_cache.py",
+          "lines": "3732-3755",
+          "observation": "swa_reprefill_tail_tokens() computes tail reprefill tokens needed when a radix hit lacks late-layer SWA coverage."
+        },
+        {
+          "file": "python/sglang/srt/mem_cache/kv_cache_builder.py",
+          "lines": "290-300",
+          "observation": "Rejects disaggregation_decode_enable_radix_cache for DeepSeek-V4/V4.1 architectures unless _unified_kv is enabled (configs/deepseek_v41.py:38-39 maps V41 to DeepseekV4 and arg_groups/deepseek_v4_hook.py:313-330 forbids unified KV on V4.1); therefore V4.1 paged layout cannot enable native decode-side radix cache out of the box."
+        },
+        {
+          "file": "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+          "lines": "271-320, 335-401",
+          "observation": "Rejects --enable-encoder-swa-bounded-replay on gfx942, ROCm DP attention, ROCm PD prefill, and radix sessions. Under HIP DP attention, decoder bounded replay accepts only moe_a2a_backend in ('none', 'mori'). DSpark PD requires static verify and matching block size/KV layout."
+        },
+        {
+          "file": "python/sglang/srt/session/streaming_session.py",
+          "lines": "167-177",
+          "observation": "On FINISH_ABORT, try_cache_finished_req deletes self.slots[req.session.session_id], discarding the session slot."
+        },
+        {
+          "file": "python/sglang/srt/session/session_controller.py",
+          "lines": "209-265",
+          "observation": "Streaming sessions reject concurrent _inflight, replace, drop_previous_output, and offset != 0; non-streaming sessions reject appending to unfinished requests."
+        },
+        {
+          "file": "python/sglang/srt/managers/scheduler.py",
+          "lines": "3727-3775, 4174-4188, 5565-5780",
+          "observation": "abort_request defers chunked-prefill abort via _pending_chunked_abort_req and lets running requests execute one more decode forward pass; enable_priority_preemption triggers at batch admission; pause_generation is engine-global (_engine_paused = True), not per-branch."
+        },
+        {
+          "file": "python/sglang/srt/managers/scheduler_components/dp_attn.py",
+          "lines": "63-86, 194, 297",
+          "observation": "exchange_sync_rows runs CPU Gloo gather+broadcast across DP8 ranks; MLPSyncBatchInfo appends a 12th int64 vote slot for Dynamic EPLB."
+        },
+        {
+          "file": "python/sglang/srt/disaggregation/decode.py",
+          "lines": "1480-1510",
+          "observation": "Implements generic decode-side radix prefix matching and decode_prefix_len suffix transfer protocol (blocked for V4.1 paged layout by kv_cache_builder.py:290-300)."
+        },
+        {
+          "file": "sgl-model-gateway/src/routers/http/pd_router.rs",
+          "lines": "256-340, 449-470, 695-705, 748-765",
+          "observation": "One-shot P->D bootstrap injection forwarding full JSON request body to both prefill and decode workers."
+        },
+        {
+          "file": "python/sglang/srt/models/deepseek_v4_replay_tail.py",
+          "lines": "156-165",
+          "observation": "DecoderReplayTail.maybe_create checks is_cuda() (line 160), so decoder tail replay graphs do not activate on ROCm/HIP."
+        },
+        {
+          "file": "python/sglang/srt/models/deepseek_v4.py",
+          "lines": "975-978, 4782-4800",
+          "observation": "o_groups=8 constrains attn_tp_size via n_local_groups = n_groups // attn_tp_size (:975-978); V4.1 vision path requires CP=1 and PP=1 (:4782-4800)."
+        },
+        {
+          "file": "python/sglang/srt/entrypoints/openai/serving_chat.py",
+          "lines": "1160-1172, 1479-1485",
+          "observation": "Extracts reasoning_effort from chat_template_kwargs (:1160-1172), while V4.1 thinking control reads chat_template_kwargs.thinking (:1479-1485)."
+        },
+        {
+          "file": "python/sglang/srt/models/deepseek_v41_vit.py",
+          "lines": "1-151",
+          "observation": "DeepSeek-V4.1 ViT (2D RoPE bidirectional vision encoder) and Aligner."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/mi308x-decode/dsv41-flash/aiter",
+      "commit": "533886207efe09a74383a36929672efdcdebc3b8",
+      "findings": [
+        {
+          "file": "aiter/ops/flydsl/kernels/mla_dsv4/common/large_address.py",
+          "lines": "6-44",
+          "observation": "Implements large-address / flat64 addressing used by FlyDSL extend.py:28 and verify32_insert/service.py:38, superseding the legacy 31-bit 2 GiB offset limit."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/mi308x-decode/dsv41-flash (parent workspace historical reports)",
+      "findings": [
+        {
+          "file": "C256_Decode_GPU_Trace_对比分析.md",
+          "sha256": "0732eceb61a91dbb4fa3765a8c9eec709dcfb9653347f2fd1121045cb7e33038",
+          "lines": "1-370",
+          "observation": "Historical 8x MI308X C256 (~100K context, DSPARK 5/1/6) descriptive comparison of Trace A (SGLang 2d0694ed4c + AITER 6d48bc79a, 22 loaded steps, mean 54.606 ms) vs Trace B (SGLang 3e5c2700a7 + patches + AITER 4894140f7, 9 loaded steps, mean 67.814 ms; neither is ff17c3fad0): MegaMoE S1+S2+EP Combine 25.608 ms vs 25.581 ms; sampling + commit + step gap account for 70.4% of the 13.208 ms gap (step gap difference 3.292 ms, line 324 explicitly notes independent attribution requires controlled experiments); Step 5032 earliest-to-latest DP rank Gloo entry skew (DP3 vs DP5) is 2.659 ms (line 239) and DP5 full process_queue is 1.984 ms (lines 261-263, within which 3 KV copies total ~83.3 us); selected steps explicitly exclude active EPLB snapshot/rebalance windows (lines 340-344)."
+        },
+        {
+          "file": "动态EPLB_当前方案与状态说明.md",
+          "sha256": "5b38524d8bb9c09196e5b4bc2edba2eb4c067419619ababb60e6a75801636ac0",
+          "lines": "1-291",
+          "observation": "Documents Dynamic EPLB on dedicated 8x MI308X EP8 Decode (line 270 restricts to dedicated EP8 Decode): 40x384 experts (48 active + 4 spare slots/GPU = 2.81 GiB/GPU), zero HIP Graph recaptures, DP8 MLPSyncBatchInfo piggyback voting, and hipMemcpyDeviceToDeviceNoCU (ROCm SDMA copy kind 1024)."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/MiniSkydive",
+      "commit": "1d828838ad9a9900a343149898f28bd771608701",
+      "findings": [
+        {
+          "file": "MiniSkydive_Technical_Report.pdf",
+          "sha256": "db12464594514befc3ffbfd905df6eb4e9ff43d903c2b06f1a481e1845ad9f95",
+          "observation": "Reports DeepSeek-V4.1-Flash + MiniSkydive: OSWorld-Verified (360 tasks) 47.5% Avg / 47.2% SR (Table 6 shows removing System 2 drops average score from 47.5% to 21.7%, a 25.8 percentage-point drop); 20-task subset (Table 10, p. 20) 75.0% SR, 10.1 steps, 806 ms median / 829 ms mean first-action latency, 109.2 s wall time, 35.3% multi-turn KV prefix reuse, System 2 triggered on 74.3% of turns; Skydive-Arena 453.0; Table 9 (p. 20) and Appendix D (p. 21) show disabling System 2 raises sub-second visual-reflex tasks Foley 52->93 and That 330->530."
+        },
+        {
+          "file": "src/skydive_agent/context/memory.py",
+          "lines": "326-346, 399-448",
+          "observation": "prune_old_images mutates historical turns and increments _prefix_epoch (invoked conditionally by runtime.py:1793-1802 when non-local, dedup disabled, >6 frames, non-early/non-watch); messages() and types.py:34-35 re-Base64-encode historical screenshots per call."
+        },
+        {
+          "file": "src/skydive_agent/agent/runtime.py",
+          "lines": "44-46, 458-500, 1205-1266, 1605, 1793-1802",
+          "observation": "_EARLY_PARTIAL_SAFE_VERBS whitelists click/open_url by verb only; executor_worker auto-resumes soft-paused tasks after 6 s and executes coordinates against _latest_frame; reflector.evaluate is awaited serially (:1605); post-action capture fallback polling (:458-500) combines with config.toml:63-64 (180/400 ms) and skydive_session.py:774 (900 ms) into a conditional waiting budget up to 1.48 s."
+        },
+        {
+          "file": "src/skydive_agent/api/skydive_session.py",
+          "lines": "346, 774, 829-844, 998-1008, 1391",
+          "observation": "say outputs text bubbles without client PCM playback ACK; request_cmd removes _pending[cmd_id] on timeout/cancel rather than retaining late OS ACKs; Early Action drain waits up to 600 ms on a conditional branch (:998-1008); _maybe_trigger_screen_watch mixes active and idle watch triggers."
+        },
+        {
+          "file": "src/skydive_agent/audio/asr.py",
+          "lines": "167-184",
+          "observation": "Partial ASR probes (250 ms minimum interval, skipping when already busy) and Final ASR contend on a single threading.Lock around OfflineRecognizer."
+        },
+        {
+          "file": "src/skydive_agent/llm/client.py",
+          "lines": "118-161, 218-226, 258-282",
+          "observation": "Implements an existing image dedup proxy protocol (/_dedup_health + cache://) (:118-161); passes reasoning_effort plus enable_thinking/thinking_mode in chat_template_kwargs (:218-226) whereas dev-308x V4.1 reads chat_template_kwargs.thinking (serving_chat.py:1479-1485)."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/vllm-omni",
+      "commit": "726536fbed886318a741b606eb83274a899c9aa5",
+      "findings": [
+        {
+          "file": "vllm_omni/core/sched/hybrid_checkpoint.py",
+          "lines": "253-310, 364-458",
+          "observation": "Refinement to 2026-12-23 note: handles heterogeneous Full-Attention KV truncation, partial tail-block invalidation, and Mamba/GDN state capture (:253-310) with multi-tag (floor/turn) storage and request_pause_and_park() (:364-458, invoked in omni_ar_scheduler.py:418,2771), while remaining decoupled from playback_ledger.py / tool_calls.py and not covering DeepSeek-V4.1 multi-pool state or partial external commit frontiers."
+        }
+      ]
+    },
+    {
+      "repo": "/Users/zkx/sglang-omni",
+      "commit": "c75ac3f7616109dbdf70de6383de22657863e637",
+      "findings": [
+        {
+          "file": "sglang_omni/models/qwen3_omni/thinker_session.py",
+          "lines": "40, 58, 82, 187-207, 237-241",
+          "observation": "Line-anchor refinement to 2026-12-23 note: CODEC_FRAME_MS = 80 is at line 40; has_stale_kv and rebuild comments/flags sit at lines 58, 82 with assignment sites at lines 187-207 and 237-241."
+        }
+      ]
+    }
+  ]
+}
